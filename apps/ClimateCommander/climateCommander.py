@@ -8,7 +8,7 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 from appdaemon import adbase as ad
 import datetime
