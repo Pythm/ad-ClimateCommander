@@ -32,6 +32,14 @@ One app controls one climate entity: a heater (floor heating, panel heater) or a
 ---
 ## 🚨 Breaking Changes
 
+### 1.5.1
+- **Classic HVAC, `fan_only` to heat at target - 0.3** (0.54 F; was: at the target), the same line as `controller: adaptive`. A room that cools after an overshoot now drifts 0.3 below the target before heating starts again.
+- **Classic HVAC, setpoint after `fan_only` without a valid learned setpoint** (fewer than 10 samples, or none for the present outdoor temperature and lux): the last setpoint held in heat, after an app restart the climate's present setpoint, without the minus 1 (before: the learned setpoint minus 1 also when it was not valid). With a valid learned setpoint nothing changed. See [HVAC modes, fan and preset](#hvac-modes-fan-and-preset).
+- Classic learning waits for the first outdoor temperature; before, a setpoint could be stored under the startup default 10. A WARNING is logged when no outdoor temperature has arrived 30 minutes after startup.
+- After moving to one app per device, a device's learned data is removed from the old list app's JSON file once it is in the new app's file, and an old file left empty is deleted. See [One app per device](#one-app-per-device).
+- A WARNING at startup when an indoor sensor reports in another unit (C / F) than the app uses.
+- A rain or lux value from the Weather app that is not a number keeps the previous value (before: an error in every weather event).
+
 ### 1.5.0
 **Every controller:** the "Window open" notification now comes when a window is open and the room is more than 0.3 below the target, see [Notifications](#notifications). Before, it needed both the room and the outdoor temperature below `getting_cold` (default 18), which a heated room hardly ever reached, so it was in practice never sent.
 
@@ -256,6 +264,8 @@ Why one app per device: a change to one device's YAML reloads only that device, 
 - these keys can also be given once at the app level and are then inherited by every device that does not set them itself: `vacation_temp`, `max_vacation_temp`, `screening_temp`, `getting_cold`, `getting_hot_offset`, `rain_level`, `anemometer_speed`, `spend_temp_offset`, `notify_receiver`, `cloud_cover`;
 - a device can set its own `vacation` entity; without it the app-level `vacation` is used.
 
+**Moving from the old style**: on its first start a one-device app copies the device's learned data from the old app's JSON file in the same `json_path` folder. At every start the device is then removed from the old file once the new app's file holds all of it (every learned outdoor temperature and lux step of the old entry), and only when the old app is no longer in your apps configuration. An old file left empty is deleted. Devices in the old file that have no app of their own yet are left alone.
+
 ---
 ## How the setpoint is found
 
@@ -355,7 +365,7 @@ The target is `target_indoor_temp`, or the value of `target_indoor_input` (an `i
 - Limits: the setpoint stays within 4 of a valid learned setpoint. Without a valid learned setpoint it stays within 8 of the target. HVAC in heat: never below `target_indoor_temp - max_setpoint_drop` (default 3 C / 5.4 F) or the climate's `min_temp`, see [Heat pump cycling](#heat-pump-cycling).
 - **Sent at once**: the result of the rules above is sent in that run, rounded to 0.5 (heat and cool). Example: setpoint 21.0, the rules give 22.8: 23.0 is sent. The only limit per run is the one towards a valid learned setpoint described above.
 
-**Learning (needs `json_path`).** When the setpoint has not changed for 2 hours (and at most once every 2 hours), the setpoint is stored as a running average for the current outdoor temperature (2-degree steps) and outdoor lux (5000-lux steps). A learned setpoint counts as valid when it exists for the current outdoor temperature and lux step and has at least 10 samples. After 100 samples the count is set back to 10, so recent samples weigh more. Learning happens only in normal operation: not with open windows, not on vacation, not during `daytime_savings` or `daytime_increasing`, not while ElectricalManagement sends `save`, `spend` or `reduce`, and not while an HVAC unit cools. An HVAC also learns nothing within 2 hours of a mode change (heat, `fan_only`, cool, off; by the app or by hand), and nothing while the climate reports an `hvac_action` other than `heating` or `idle`. Without `json_path` nothing is learned and the current setpoint is the reference.
+**Learning (needs `json_path`).** When the setpoint has not changed for 2 hours (and at most once every 2 hours), the setpoint is stored as a running average for the current outdoor temperature (2-degree steps) and outdoor lux (5000-lux steps). A learned setpoint counts as valid when it exists for the current outdoor temperature and lux step and has at least 10 samples. After 100 samples the count is set back to 10, so recent samples weigh more. Learning happens only in normal operation and after the first outdoor temperature has arrived: not with open windows, not on vacation, not during `daytime_savings` or `daytime_increasing`, not while ElectricalManagement sends `save`, `spend` or `reduce`, and not while an HVAC unit cools. An HVAC also learns nothing within 2 hours of a mode change (heat, `fan_only`, cool, off; by the app or by hand), and nothing while the climate reports an `hvac_action` other than `heating` or `idle`. Without `json_path` nothing is learned and the current setpoint is the reference.
 
 **Open windows** (any `windowsensors` entity `on` for 2 minutes): the heater setpoint becomes `vacation_temp`, or `save_temp` when that is set and lower (the lowest of the two, as in table mode). HVAC switches to `fan_only` instead, see [HVAC modes](#hvac-modes-fan-and-preset).
 
@@ -744,7 +754,7 @@ An HVAC device runs as described in [When a device runs](#when-a-device-runs) an
 
 **In `fan_only`** (not on vacation, windows closed):
 - Switch to `cool` when the room is more than 2 above the target, the outdoor temperature is above `target_indoor_temp - 4`, and either it is between sunrise and 30 minutes before sunset without rain, or the room is more than 3 above the target.
-- Switch to `heat` when the room is at or below the target. 10 seconds later the setpoint is set to the last setpoint the app held in heat, but at most the learned setpoint minus 1 (without learned data: the current setpoint minus 1, or the target minus 1 if the setpoint is more than 6 away from the target). After an app start or reload, before anything was held, the learned setpoint minus 1 is used. In indoor mode never below the lowest heat setpoint (`target_indoor_temp - max_setpoint_drop`). Right after a vacation ended, the heat run 10 seconds later sets the setpoint as described in [Cold start after vacation](#cold-start-after-vacation) instead.
+- Switch to `heat` when the room is 0.3 (0.54 F) or more below the target. 10 seconds later the setpoint is set to the last setpoint the app held in heat, but at most the learned setpoint minus 1 when the learned setpoint is valid (at least 10 samples for the present outdoor temperature and lux). After an app start or reload, before anything was held, the valid learned setpoint minus 1 is used. Without a valid learned setpoint: the last setpoint held in heat, after an app start or reload the climate's present setpoint, without the minus 1; when a cold start after a vacation was ended early (a window opened) and nothing has been held since, the way down of the cold start instead of its boost. In indoor mode never below the lowest heat setpoint (`target_indoor_temp - max_setpoint_drop`). Right after a vacation ended, the heat run 10 seconds later sets the setpoint as described in [Cold start after vacation](#cold-start-after-vacation) instead.
 - `controller: adaptive` has its own rules for this, with a hard floor: heat at the latest when the room is 0.3 below the target, see [Never cold in fan_only](#never-cold-in-fan_only).
 
 **In `fan_only` on vacation** (windows closed):
@@ -759,7 +769,7 @@ A heat pump whose room sensor sits in the unit's air flow can cycle between `hea
 
 What the classic controller does about it (indoor mode, HVAC in heat):
 - **Trend hold** over the reports of the last hour (see [the step rules](#indoor-mode-keep-a-fixed-indoor-temperature)), kept up in `fan_only` too, so the first run after `fan_only` already knows that the room was falling.
-- **A learned setpoint is a ceiling, not a jump target**: the setpoint moves towards it by at most 0.5 per run. Back from `fan_only`, the setpoint starts from the last one held in heat, at most the learned setpoint minus 1.
+- **A learned setpoint is a ceiling, not a jump target**: the setpoint moves towards it by at most 0.5 per run. Back from `fan_only`, the setpoint starts from the last one held in heat, at most the valid learned setpoint minus 1.
 - **No learning within 2 hours of a mode change**, so cycling does not push the learned setpoints up further.
 - **Lower before `fan_only`** (without `has_fireplace`): at target + 0.6 the unit switches to `fan_only` only when the setpoint is already at its lowest or the room is still rising (not seen on a sensor that reports less often than about every 25 minutes, see [Sensors that report rarely](#sensors-that-report-rarely)); otherwise the setpoint is lowered by the normal adjustment, at once, and the unit stays in heat. The lowest setpoint is `target_indoor_temp - max_setpoint_drop` (default 3 C / 5.4 F).
 - **Way back after a lowering**: once the room is at or below the target again and does not reach it within `trend_hold_hours` by itself, a setpoint lowered this way goes back to the value from before the lowering, even when the adjustment alone would give less. Example: target 23, `max_setpoint_drop` 3 (lowest 20), learned setpoint 25.5. The room is at 23.7 with setpoint 24.5 and no longer rising: instead of `fan_only` the setpoint is lowered by the adjustment (24.5 - 0.7 = 23.8, sent as 24.0), and again at the next runs. Say it has reached 22.5 when the room is down at 22.9 and still falling: the next run sets it back to min(24.5 from before the lowering, learned 25.5, 23 + 4) = 24.5. This is the classic controller; the adaptive controller has no such rule, it sends its calculated setpoint.
@@ -823,7 +833,7 @@ A screen is not opened while one of its own `windowsensors` is `on`. A cover tha
 
 ClimateCommander needs the [ad-Weather](https://github.com/Pythm/ad-Weather) app. It collects your weather sensors in one app and sends the `WEATHER_CHANGE` event with `temp`, `rain`, `wind`, `lux` and `cloud_cover`. Values it does not have are sent as `None` and ignored. The app name is `weather` unless you set `weather_app`. At startup ClimateCommander uses the last values the Weather app has sent, so it does not wait for the next change.
 
-Outdoor values are kept per ClimateCommander app. Until the first outdoor temperature arrives, indoor mode uses 10 and table mode waits.
+Outdoor values are kept per ClimateCommander app. Until the first outdoor temperature arrives, indoor mode uses 10 and learns nothing, and table mode waits. When none has arrived 30 minutes after startup, a WARNING is logged.
 
 **Condition and forecast** (ad-Weather 0.3.0 or later; `controller: shadow` / `adaptive` only). The event may also carry `condition` (the weather entity state, such as `sunny` or `cloudy`) and `forecast`: a list of entries with `time` (ISO time with an offset), `temp`, `condition`, `cloud_cover`, `rain` and `wind`, for the next `forecast_hours` hours set in ad-Weather. The adaptive controller learns per weather class and looks the forecast up for its lead, see [Learned hold, recovery and sun](#learned-hold-recovery-and-sun). Entries without a valid time are skipped. Without `forecast_hours` the current condition is used for the lead. Older ad-Weather versions send neither: nothing changes then.
 
@@ -883,7 +893,7 @@ In a one-device app all keys (app-level and device keys) go at the top level of 
 | `HASS_namespace` | string | no | `default` | Home Assistant namespace. Also the default for each device's `namespace`. |
 | `MQTT_namespace` | string | no | `mqtt` | MQTT namespace, used for `OutLuxMQTT` and `OutLuxMQTT_2`. |
 | `weather_app` | string | no | `weather` | Name of the ad-Weather app. An ERROR is logged if it is not found. |
-| `unit_of_measurement` | string | no | from sensors | `C` or `F`. Without it the unit is read from `outside_temperature`, then from the devices' `indoor_sensor_temp`. If no unit is found the app stops. |
+| `unit_of_measurement` | string | no | from sensors | `C` or `F`. Without it the unit is read from `outside_temperature`, then from the devices' `indoor_sensor_temp`. If no unit is found the app stops. An indoor sensor in the other unit logs a WARNING: mixed C / F sensors are not supported. |
 | `json_path` | string | no | none | Folder for `<app name>.json` (learned setpoints, HVAC fan mode). Must end with `/`. Without it nothing is learned. |
 | `vacation` | entity | no | `input_boolean.vacation` if it exists | `input_boolean` that turns on vacation. |
 | `notify_app` | string | no | none | Name of your own notification app (it needs a `send_notification` method). Without it the Home Assistant `notify` service is used. |
@@ -1175,7 +1185,9 @@ Messages in the AppDaemon log, and what they mean:
 | INFO | `<climate>: indoor temp is None. Aborting setting new temperature` | HVAC without a usable indoor temperature. Check `indoor_sensor_temp` and the backup. |
 | INFO | `<climate>: power state '<state>' expired, back to normal.` | ElectricalManagement did not renew the state in time. |
 | INFO | `<input> is not a valid number. Using <value>.` | `target_indoor_input` has no number at startup; `target_indoor_temp` is used until it has. |
-| INFO | `Learned data for <climate> copied from <file>.` | First start of a one-device app: learned data was taken from the old app's JSON file. |
+| INFO | `Learned data for <climate> copied from <file>.` | First start of a one-device app: learned data was taken from the old app's JSON file. It is removed from the old file once that app is no longer configured, see [One app per device](#one-app-per-device). |
+| WARNING | `<app>: no outdoor temperature has arrived since startup. ...` | 30 minutes after startup no outdoor temperature from the Weather app (or `outside_temperature`). Indoor mode uses 10 and learns nothing, table mode waits. Check that ad-Weather runs and sends `temp`. |
+| WARNING | `<sensor> reports in <F/C>, but <app> runs in <C/F>. Mixed Celsius / Fahrenheit sensors are not supported.` | An indoor sensor uses another unit than the app. Use sensors in one unit. |
 | DEBUG | `<climate>: waiting for the outdoor temperature from the Weather app.` | Table mode has no outdoor temperature yet. |
 | WARNING | `<climate>: no fresh room sensor: using the climate's own sensor minus the learned offset (<x>). Integral frozen, no mode changes, no learning.` | Adaptive / shadow: the room sensor (and backup) is unavailable or silent for an hour. The room is estimated until it is back. Check the sensor's battery or connection. If the sensor is fine and only reports rarely, set `room_sensor_stale_minutes`, see [Sensors that report rarely](#sensors-that-report-rarely). |
 | WARNING | `<climate>: no fresh room sensor and no usable internal-sensor offset: open loop (feed-forward only). internal_offset_table gives an estimate.` | Adaptive / shadow: no room sensor and nothing learned yet about the climate's own sensor. Fix the sensor, or add `internal_offset_table`. |

@@ -8,7 +8,7 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 from appdaemon import adbase as ad
 import datetime
@@ -21,6 +21,18 @@ from pydantic import ValidationError
 from weather_data import OutdoorWeather
 from cc_devices import Heater, Aircondition, Notify_Mobiles, to_float
 from cc_config import AppConfig, DeviceConfig, APP_LEVEL_KEYS, UNIT_DEFAULTS, format_errors
+
+OUT_TEMP_WARN_S = 1800   # one WARNING when no outdoor temperature has arrived this long after startup
+
+
+def _holds_keys(new, old) -> bool:
+    """ True when every key of old (at every dict level) is also in new: the old JSON entry was copied into new,
+        which may have learned on since. """
+    if not isinstance(old, dict):
+        return True
+    if not isinstance(new, dict):
+        return False
+    return all(key in new and _holds_keys(new[key], value) for key, value in old.items())
 
 
 class WeatherState:
@@ -192,6 +204,7 @@ class Climate(ad.ADBase):
         self.ADapi.listen_event(self.weather_event, 'WEATHER_CHANGE',
             namespace = self.HASS_namespace
         )
+        self.ADapi.run_in(self._check_out_temp, OUT_TEMP_WARN_S)
 
             # Devices: one device per app (recommended) or the old lists
         single = self.args.get('climate') or self.args.get('heater')
@@ -223,6 +236,7 @@ class Climate(ad.ADBase):
                 level = 'WARNING'
             )
             return
+        self._warn_mixed_units(raw_devices, unit)
 
             # Persistent storage for learned setpoints and fan mode
         if cfg.json_path is not None:
@@ -238,6 +252,8 @@ class Climate(ad.ADBase):
                     changed = True
             if changed:
                 self.store.save()
+            self._remove_moved_data(cfg.json_path,
+                [raw.get('climate') or raw.get('heater') for kind, raw in raw_devices])
 
         for kind, raw in raw_devices:
             cfg = self._device_cfg(raw, kind, vacation_state)
@@ -289,6 +305,86 @@ class Climate(ad.ADBase):
             if 'F' in uom:
                 return 'F'
         return None
+
+    def _warn_mixed_units(self, raw_devices, unit:str) -> None:
+        """ One WARNING per indoor sensor whose unit is not the unit the app runs in (read once at startup). """
+        for kind, raw in raw_devices:
+            for key in ('indoor_sensor_temp', 'backup_indoor_sensor_temp'):
+                sensor = raw.get(key)
+                if not sensor:
+                    continue
+                found = self._unit_of(sensor, raw.get('namespace', self.HASS_namespace))
+                if found is not None and found != unit:
+                    self.ADapi.log(
+                        f"{sensor} reports in {found}, but {self.name} runs in {unit}. "
+                        "Mixed Celsius / Fahrenheit sensors are not supported.",
+                        level = 'WARNING'
+                    )
+
+    def _check_out_temp(self, **kwargs) -> None:
+        if not self.weather.out_temp_known:
+            self.ADapi.log(
+                f"{self.name}: no outdoor temperature has arrived since startup. Indoor mode uses "
+                f"{self.weather.out_temp} and learns nothing until one arrives; table mode waits. "
+                "Check that the Weather app sends 'temp'.",
+                level = 'WARNING'
+            )
+
+    def _remove_moved_data(self, json_path:str, entities:list) -> None:
+        """ Removes this app's devices from the JSON file of an older ClimateCommander app in the same folder (the
+            list-style app before one app per device), once the data is in this app's own file: the own entry, as
+            written on disk, holds every key of the old entry (learned buckets are never removed, so a copy that has
+            learned on since still holds them). Only when the app that file belongs to is no longer configured; a file
+            left empty is deleted. Other devices in that file are left alone. """
+        configured = getattr(getattr(self, 'app_config', None), 'root', None)
+        if not isinstance(configured, dict) or self.store is None:
+            return
+        try:
+            with open(self.store.path, 'r') as f:
+                own = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(own, dict):
+            return
+        mine = [e for e in entities if e and isinstance(own.get(e), dict)]
+        if not mine:
+            return
+        folder = os.path.dirname(self.store.path) or '.'
+        prefix = os.path.basename(json_path)
+        for other in glob.glob(os.path.join(folder, '*.json')):
+            if os.path.abspath(other) == os.path.abspath(self.store.path):
+                continue
+            base = os.path.basename(other)
+            if not base.startswith(prefix):
+                continue
+            app_name = base[len(prefix):-len('.json')]
+            if not app_name or app_name in configured:
+                continue
+            try:
+                with open(other, 'r') as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            gone = [e for e in mine
+                    if isinstance(data.get(e), dict) and 'data' in data[e] and _holds_keys(own[e], data[e])]
+            if not gone:
+                continue
+            for e in gone:
+                del data[e]
+            try:
+                if data:
+                    tmp = other + '.tmp'
+                    with open(tmp, 'w') as f:
+                        json.dump(data, f, indent = 4)
+                    os.replace(tmp, other)
+                else:
+                    os.remove(other)
+            except OSError as e:
+                self.ADapi.log(f"Could not remove moved data from {other}: {e}", level = 'WARNING')
+                continue
+            self.ADapi.log(f"Removed {gone} from {other} (moved to {self.store.path}).", level = 'DEBUG')
 
     def _migrate_device_data(self, entity:str) -> None:
         """ First start of a one-device app: take the learned data for this entity from another

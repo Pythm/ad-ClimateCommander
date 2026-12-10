@@ -74,6 +74,7 @@ DIAG_KEYS = ('src', 'R', 'in_f', 'rate', 'rate_wide', 'out_slow', 'out_day', 'ex
              'antic', 'step_cap', 'sp_avg', 'boot', 'quick_down', 'floor_heat', 'mode_lost', 'sun_gate')
 SUN_EXTRAPOLATE = (600, 3600)      # sun_entity: the lead position from the reading 10 to 60 min old (no location known)
 WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event when the room is this far below the target (x unit_scale)
+HEAT_RETURN_BELOW = 0.3            # owner: classic HVAC fan_only -> heat when the room is this far below the target (x unit_scale)
 FORECAST_MAX = 72                  # forecast entries kept from one WEATHER_CHANGE event
 
 
@@ -188,6 +189,7 @@ class Heater:
         self._vacation_ended:bool = False  # vacation went from on to off: the next run starts the heating (indoor mode)
         self._cold_start:bool = False      # the cold start setpoint after a vacation is held (memory only)
         self._cold_start_since = None
+        self._boost_in_unit:bool = False   # a cold start ended early: the unit may still hold its boost setpoint
         self._heat_setpoint_before_vacation = None
 
         self.daytime_savings:list = cfg.get('daytime_savings') or []
@@ -1189,6 +1191,8 @@ class Heater:
             self._vacation_ended = True
 
     def _end_cold_start(self) -> None:
+        if self._cold_start:
+            self._boost_in_unit = True
         self._cold_start = False
         self._cold_start_since = None
 
@@ -1271,6 +1275,7 @@ class Heater:
         elif (
             learn
             and self.store is not None
+            and self.weather.out_temp_known   # the outdoor bucket would be the startup default
             and self.ADapi.datetime(aware=True) - self.heater_temp_last_changed > datetime.timedelta(hours = 2)
             and self.ADapi.datetime(aware=True) - self.heater_temp_last_registered > datetime.timedelta(hours = 2)
             and self._may_learn()
@@ -2121,6 +2126,7 @@ class Aircondition(Heater):
             and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'heat'
         ):
             self._last_heat_setpoint = temperature - self._applied_offset
+            self._boost_in_unit = False
 
     def _held_heat_setpoint(self):
         """ The last setpoint sent in heat; before anything was sent (app start) the one the unit holds in heat. """
@@ -2131,15 +2137,26 @@ class Aircondition(Heater):
         return super()._held_heat_setpoint()
 
     def _setHeatingTempFromPersisten(self, **kwargs) -> None:
-        """ Setpoint after fan_only -> heat (offset -1). Indoor mode: the setpoint held in heat before, with the learned
-            setpoint + offset as the ceiling (after an app restart only the latter), not below _lowest_heat(). """
+        """ Setpoint after fan_only -> heat (offset -1). Indoor mode, valid learned setpoint: the setpoint held in heat
+            before, with the learned setpoint + offset as the ceiling (after an app restart only the latter). Without a
+            valid learned setpoint (owner): the setpoint held in heat before, after an app restart the climate's
+            present setpoint, no offset; when that is the boost of a cold start that ended early (a window), the cold
+            start's way down instead. Never below _lowest_heat(). """
         if self.target_mode != 'indoor':
             super()._setHeatingTempFromPersisten(**kwargs)
             return
         temp, valid_temp_data = self._getHeatingTempFromPersisten()
-        temp += kwargs.get('offset', 0.0)
-        if self._last_heat_setpoint is not None:
-            temp = min(temp, self._last_heat_setpoint)
+        if valid_temp_data:
+            temp += kwargs.get('offset', 0.0)
+            if self._last_heat_setpoint is not None:
+                temp = min(temp, self._last_heat_setpoint)
+        elif self._last_heat_setpoint is not None:
+            temp = self._last_heat_setpoint
+        elif self._boost_in_unit:
+            temp = self._cold_start_goal()
+        else:
+            present = self.get_heater_temp()
+            temp = present if present is not None else temp + kwargs.get('offset', 0.0)
         self._send_temperature(round_half(max(temp, self._lowest_heat())))
 
     def _heat_limits(self, heater_temp:float, in_temp:float, new_temperature:float) -> float:
@@ -2475,7 +2492,8 @@ class Aircondition(Heater):
                     if set_cool:
                         self._set_hvac_mode('cool')
 
-                elif in_temp <= self.target_indoor_temp:
+                elif in_temp <= self.target_indoor_temp - HEAT_RETURN_BELOW * self.unit_scale:
+                    # owner: back to heat at target - 0.3, as the adaptive band floor (was: at target)
                     self._set_hvac_mode('heat')
                     # Set new temperature after change to heating
                     if self._vacation_ended:
