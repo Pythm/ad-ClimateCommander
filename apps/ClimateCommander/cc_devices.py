@@ -75,7 +75,8 @@ ROOM_SCREEN_EVERY = datetime.timedelta(minutes = 5)   # room trigger (_room_scre
 DIAG_KEYS = ('src', 'R', 'in_f', 'rate', 'rate_wide', 'out_slow', 'out_day', 'excess', 'base_w', 'solar', 'bias_int',
              'target_eff', 'ff', 'i', 'p', 'trim', 'room_term', 'sp_ctrl', 'increase_hold',
              'rise', 'rise_fan', 'smoothing', 'hold', 'hold_n', 'push', 'push_g', 'learning', 'sun_elev', 'sun_az', 'cond', 'solar_exp',
-             'antic', 'step_cap', 'sp_avg', 'boot', 'quick_down', 'floor_heat', 'mode_lost', 'sun_gate')
+             'antic', 'step_cap', 'sp_avg', 'boot', 'quick_down', 'floor_heat', 'mode_lost', 'sun_gate',
+             'solar_used', 'sun_room')
 SUN_EXTRAPOLATE = (600, 3600)      # sun_entity: the lead position from the reading 10 to 60 min old (no location known)
 WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event when the room is this far below the target (x unit_scale)
 WINDOW_COLD_DROP = 0.5             # owner: ... and the room has fallen this much since the window opened (x unit_scale) ...
