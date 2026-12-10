@@ -59,6 +59,9 @@ TREND_WINDOW = datetime.timedelta(minutes = 60)   # room trend: least squares ov
 TREND_MIN_POINTS = 3                               # ... with at least this many reports ...
 TREND_MIN_SPAN = datetime.timedelta(minutes = 20)  # ... spanning at least this (else the trend is unknown, 0)
 TREND_KEEP = datetime.timedelta(hours = 3)         # room reports kept this long
+SUN_ROOM_BAND = 0.3                # owner 2026-12-10: the window (sun) correction lowers the setpoint by none of it at target - this,
+                                   #    all of it at the target (linear between), not more while the room falls (x unit_scale)
+SUN_FALL_SPAN = datetime.timedelta(minutes = 30)   # ... 'falls': the room trend over at least this (least squares, last hour)
 FAN_RISE = 0.2                     # (C per hour) HVAC without has_fireplace: heat -> fan_only at target + 0.6 only while the room still rises this fast
 RETURN_ABOVE_TARGET = 4            # HVAC: the fast way back after lowering for an overshoot goes at most this far above target
 LEARN_AFTER_MODE_CHANGE = datetime.timedelta(hours = 2)   # HVAC: no setpoint learned this long after a mode change
@@ -218,6 +221,7 @@ class Heater:
             # Indoor temperature trend
         self.trend_hold_hours:float = cfg.get('trend_hold_hours', 2.0)
         self._room_hist:dict = {'primary': [], 'backup': []}   # (report time, value) of distinct reports per sensor
+        self._sun_used = None              # the window correction that lowered the setpoint at the last run (memory only)
         self._in_source:str = 'primary'    # the sensor get_in_temp used last
         self._room_screen_last = None      # when the room trigger last tried to close the screens (ROOM_SCREEN_EVERY)
         for source, entity in (('primary', self.indoor_sensor_temp), ('backup', self.backup_indoor_sensor_temp)):
@@ -764,6 +768,27 @@ class Heater:
                           TREND_WINDOW.total_seconds(), TREND_MIN_SPAN.total_seconds(), TREND_MIN_POINTS)
         return 0.0 if rate is None else rate
 
+    def _sun_share(self, sun:float, room) -> float:
+        """ The part of the window sensor's correction (sun, degrees above target + window_offset) that may lower the
+            setpoint (owner 2026-12-10). The sun on the window helps a room below the target up, so it must not turn the
+            climate down then, nor while the room falls: none of it with the room at target - SUN_ROOM_BAND, all of it at
+            the target (linear between); while the room falls (trend over SUN_FALL_SPAN or more below 0) no more than at
+            the last run; an unknown trend counts as falling below the target and not at or above it. room None (no
+            room sensor): all of it, as before. """
+        if room is None:
+            self._sun_used = sun
+            return sun
+        target = self.target_indoor_temp
+        band = SUN_ROOM_BAND * self.unit_scale
+        used = sun * min(1.0, max(0.0, (room - (target - band)) / band))
+        rate = ls_slope_h(self._room_hist.get(self._in_source, []), self.ADapi.datetime(aware=True),
+                          TREND_WINDOW.total_seconds(), SUN_FALL_SPAN.total_seconds(), TREND_MIN_POINTS)
+        falling = rate < 0 if rate is not None else room < target
+        if falling:
+            used = min(used, self._sun_used or 0.0)
+        self._sun_used = used
+        return used
+
     def _trend_rule(self, in_temp:float) -> tuple[bool, bool]:
         """ Returns (hold, not_valid). hold: the room moves towards target and reaches it within trend_hold_hours
             at its present rate, so the setpoint is kept. not_valid: the room moves towards target too slowly (or at
@@ -842,6 +867,8 @@ class Heater:
         doDaytimeIncreasing = False
         saving = self.DaytimeSaving()
         now = self.ADapi.datetime()
+        # Overlapping periods (intended): the result is set by each period whose times apply, in list order, so a later
+        # period with `presence` and nobody home turns the increase off again even when an earlier one switched it on.
         for index, daytime in enumerate(self.daytime_increasing):
             applies = False
             daytime = self._mode_period(daytime)
@@ -1414,8 +1441,8 @@ class Heater:
                 window_temp = self.target_indoor_temp + self.window_offset
                 self.ADapi.log(f"{self.window_temp} has no temperature. Probably offline", level = 'DEBUG')
 
-            if window_temp > self.target_indoor_temp + self.window_offset:
-                adjust_temp_by = round((self.target_indoor_temp + self.window_offset) - window_temp, 1)
+            sun = max(0.0, window_temp - (self.target_indoor_temp + self.window_offset))
+            adjust_temp_by = -round(self._sun_share(sun, in_temp), 1)
 
         adjust_temp_by += round(self.target_indoor_temp - in_temp, 1)
 
@@ -1686,8 +1713,9 @@ class Heater:
         vacation_temp = self.getVacationTemp(current_target_temp = new_temperature, target_temp = target_temp)
         return save_temp, min(save_temp, vacation_temp)
 
-    def _table_setpoint(self, in_temp, vacation:bool) -> float:
-        """ Setpoint from the table, weather, window/indoor sensors, power state and daytime savings. """
+    def _table_setpoint(self, in_temp, vacation:bool, room = None) -> float:
+        """ Setpoint from the table, weather, window/indoor sensors, power state and daytime savings. room: the room
+            sensor's value (None without one: in_temp may then be the climate's own reading), for the window part. """
         target_temp = self.current_target_temp_entry()
         new_temperature = self._table_base(target_temp)
         vacation_temp = self.getVacationTemp(current_target_temp = new_temperature, target_temp = target_temp)
@@ -1704,8 +1732,8 @@ class Heater:
             if window_temp is None:
                 window_temp = self.target_indoor_temp + self.window_offset   # at the threshold: no correction
                 self.ADapi.log(f"{self.window_temp} has no temperature. Probably offline", level = 'DEBUG')
-            if window_temp > self.target_indoor_temp + self.window_offset:
-                adjust = float(window_temp - (self.target_indoor_temp + self.window_offset))
+            sun = max(0.0, float(window_temp - (self.target_indoor_temp + self.window_offset)))
+            adjust = self._sun_share(sun, room)
 
         if in_temp is not None and in_temp > self.target_indoor_temp:
             adjust += float(in_temp - self.target_indoor_temp)
@@ -1764,6 +1792,8 @@ class Heater:
         if heater_temp is None:
             heater_temp = self.target_heater_temp
         room = self.get_in_temp()
+        if room is not None:
+            self._record_room()    # the room trend for the window correction (_sun_share)
         in_temp = room
         if in_temp is None:
             in_temp = to_float(self.ADapi.get_state(self.heater, attribute = 'current_temperature', namespace = self.namespace))
@@ -1782,7 +1812,7 @@ class Heater:
             return
         self._table_screens(room)
 
-        new_temperature = self._table_setpoint(in_temp, vacation = self.vacation_state)
+        new_temperature = self._table_setpoint(in_temp, vacation = self.vacation_state, room = room)
         if heater_temp != round_half(new_temperature):
             self._send_temperature(round_half(new_temperature))
 
@@ -2206,7 +2236,7 @@ class Aircondition(Heater):
             if self.power_state == 'reduce':
                 # As a table heater: the lowest of the save and the vacation temperature
                 return self._reduce_temperatures()[1]
-            return self._table_setpoint(real_in_temp, vacation = False)
+            return self._table_setpoint(real_in_temp, vacation = False, room = real_in_temp)
         return self._indoor_setpoint(heater_temp = heater_temp, in_temp = in_temp, mode = 'heat')
 
     # ------------------------------------------------------------------ #
