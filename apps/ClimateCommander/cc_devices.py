@@ -8,9 +8,10 @@
                  setpoint is moved step by step after the indoor sensor, and the setpoint that held
                  the target is learned per outdoor temperature and lux (JSON store). The setpoint is
                  kept while the room trend (sensor reports of the last hour) reaches the target within
-                 trend_hold_hours; a learned setpoint is approached one step per run. A normal move is at most
-                 one step (0.5) per run. After a vacation a cold room gets a higher start setpoint (cold start)
-                 until it is near the target.
+                 trend_hold_hours; a learned setpoint is approached one step per run. A normal move is the whole
+                 computed adjustment in one run, rounded to the 0.5 grid. After a vacation a cold room gets a higher
+                 start setpoint (cold start) until it is near the target; after an open window a classic heater goes
+                 back to the setpoint it held before.
       'table'  : setpoint = target_heater_temp (or target_heater_input) + the `offset` (or the
                  absolute `normal`) from the `temperatures` table for the outdoor temperature,
                  corrected for rain, wind, a window temperature sensor and an indoor sensor above
@@ -253,6 +254,9 @@ class Heater:
         self._window_opened_at = None      # when the open-window event began (the first window of it opened)
         self._window_open_room = None      # the room at that moment ('Window open' needs a drop from it)
         self._window_notify_handle = None
+        self._window_return = None         # classic indoor-mode heater: the setpoint held when the first window opened (no
+                                           # power-state offset), sent again in the first run after all are closed ...
+        self._window_return_cold:bool = False   # ... or: that window ended a cold start, whose way down is sent instead
         for window in self.windowsensors:
             is_open = self.ADapi.get_state(window, namespace = self.namespace) == 'on'
             if is_open:
@@ -273,7 +277,11 @@ class Heater:
             last_changed = self.ADapi.convert_utc(last_changed)
             if is_open and (self._window_opened_at is None or last_changed < self._window_opened_at):
                 self._window_opened_at = last_changed
-            if self.window_last_closed < last_changed:
+            # owner: only a window that is open now moves the stamp. A sensor that is 'off' (or unavailable) at startup
+            # does not: its last_changed is the time Home Assistant came back, not a close, and AppDaemon starts the app
+            # again when Home Assistant reconnects. The stamp then stays 2 h back, as if closed long ago; a real close
+            # shortly before an app restart gets no hour after it (accepted).
+            if is_open and self.window_last_closed < last_changed:
                 self.window_last_closed = last_changed
         if self.windows_is_open and self._window_opened_at is None:
             self._window_opened_at = now
@@ -377,6 +385,7 @@ class Heater:
         self.off_retry_count = 3
         if new == 'on':
             self._end_cold_start()
+            self._forget_window_return()
         elif old == 'on' and new == 'off':
             self._note_vacation_end()
         if (
@@ -430,12 +439,17 @@ class Heater:
                     self.ADapi.cancel_timer(self._window_notify_handle, silent = True)
                 self._window_notify_handle = self.ADapi.run_in(self._window_notify_timer,
                     WINDOW_NOTIFY_AFTER.total_seconds() - 120 + 1)
+                self._note_window_return()
             self.windows_is_open = True
             self._end_cold_start()
             self.ADapi.run_in(self._set_indoortemp, 1)
 
     def _windowClosed(self, entity, attribute, old, new, **kwargs) -> None:
         if self.windowsopened() == 0:
+            if old != 'on' and not self.windows_is_open:
+                # Not a close: the sensor came back as 'off' (from unavailable, as after a Home Assistant restart) with
+                # no window open. A close stamp here would hold raises and learning back for an hour.
+                return
             if self.windows_is_open:
                 self.notify_hot_armed = True
             self.window_last_closed = self.ADapi.datetime(aware=True)
@@ -459,9 +473,10 @@ class Heater:
         return opened
 
     def tryScreenOpen(self) -> None:
-        """ Tries to open screens on weather updates from rain and lux sensors """
+        """ On rain, wind (anemometer) and every lux change, also from own lux sensors: tries to open each screen. One
+            that does not open and waits for lux (can_close_on_lux) tries to close with the lux in use now. """
         for s in self.screening:
-            s.check_if_try_screen_open()
+            s.retry_on_weather()
 
     # ------------------------------------------------------------------ #
     # What starts a run: the periodic tick, sensor reports, persons, period boundaries
@@ -615,10 +630,18 @@ class Heater:
     # Screens between runs: the room trigger (a report from the room sensor in use)
     # ------------------------------------------------------------------ #
 
+    def _screen_target(self) -> float:
+        """ The target the screen checks compare the room with. Controller adaptive with a target_table: the target
+            of the controller's last run without its shifts (the table value), so the screens follow the target the
+            room is steered to. Else, and before the first run: target_indoor_temp (classic and shadow always). """
+        if self.controller == 'adaptive' and self.ctrl is not None and self.ctrl.cfg.target_table and self.ctrl.base_tgt is not None:
+            return self.ctrl.base_tgt
+        return self.target_indoor_temp
+
     def _room_warm(self, room:float) -> bool:
         """ The normal close condition of the runs: the room above target + 0.2 and no wind for 45 min. """
         return (
-            room > self.target_indoor_temp + 0.2
+            room > self._screen_target() + 0.2
             and self.ADapi.datetime(aware=True) - self.last_windy_time > datetime.timedelta(minutes = 45)
         )
 
@@ -626,7 +649,7 @@ class Heater:
         """ The heater's close condition: on vacation the room above target (no +0.2, no wind check, as the classic
             vacation branch), otherwise _room_warm. The outdoor check (screening_temp) is separate. """
         if self.vacation_state:
-            return room > self.target_indoor_temp
+            return room > self._screen_target()
         return self._room_warm(room)
 
     def _screen_room(self):
@@ -647,7 +670,7 @@ class Heater:
         """ Whether the room trigger may try to close the screens now: the close rule of the run that is in control,
             on the raw room value. Classic and shadow: heaters (indoor and table mode) use the heater rule; an HVAC only
             in heat and not on vacation (cool, fan_only, off and the HVAC vacation rule are left to the run).
-            Adaptive: the _controller_screens rule in every mode but cool. """
+            Adaptive: the _controller_screens rule in every mode but cool (its target: _screen_target). """
         out_warm = self.weather.out_temp > self.screening_temp
         state = self.ADapi.get_state(self.heater, namespace = self.namespace)
         if self.controller == 'adaptive':
@@ -1167,8 +1190,10 @@ class Heater:
         else:
             if self._cold_start and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off':
                 self._end_cold_start()
-            new_temperature = self._indoor_setpoint(heater_temp = heater_temp, in_temp = in_temp)
-            learn = not shifted and self.power_state == 'normal'
+            new_temperature = self._after_window(in_temp)
+            if new_temperature is None:
+                new_temperature = self._indoor_setpoint(heater_temp = heater_temp, in_temp = in_temp)
+                learn = not shifted and self.power_state == 'normal'
 
                 # Check if it is hot inside
             if (
@@ -1240,6 +1265,49 @@ class Heater:
         if self.target_mode != 'indoor' or self.windows_is_open or heater_temp is None:
             return None
         return heater_temp - self._applied_offset
+
+    # ------------------------------------------------------------------ #
+    # After an open window (classic indoor-mode heater): back to the setpoint held before
+    # ------------------------------------------------------------------ #
+
+    def _note_window_return(self) -> None:
+        """ The first window opens. owner: a classic indoor-mode heater goes back to the setpoint it holds now (without
+            the power-state offset) in the first run after all windows are closed, instead of climbing from the
+            open-window setpoint for hours. A cold start that the window ends is noted instead: its way down is the
+            setpoint to go back to. Not on vacation (the heater holds the vacation setpoint), and not while an
+            earlier value still waits to be sent (the heater holds the open-window setpoint then). Memory only. """
+        if self.hvac or self.controller != 'classic' or self.target_mode != 'indoor':
+            return
+        if self.vacation_state or self._vacation_ended or self._window_return is not None or self._window_return_cold:
+            return
+        if self._cold_start:
+            self._window_return_cold = True
+        else:
+            self._window_return = self._held_heat_setpoint()
+
+    def _forget_window_return(self) -> None:
+        self._window_return = None
+        self._window_return_cold = False
+
+    def _after_window(self, in_temp:float):
+        """ The first run with all windows closed: the remembered setpoint (after a cold start that the window ended:
+            _cold_start_goal()), with no minus 1 and with the power-state offset of this moment, kept the way
+            _indoor_setpoint keeps it. Then it is forgotten: later runs follow the normal rules, the hour without a
+            raise after a close included. None when nothing is remembered. """
+        goal, cold = self._window_return, self._window_return_cold
+        self._forget_window_return()
+        if self.controller != 'classic' or (goal is None and not cold):
+            return None
+        if cold:
+            goal = self._cold_start_goal()
+        offset = self._power_offset()
+        if offset == 0:
+            self._clear_power_offset()
+        else:
+            self._base_setpoint = goal
+            self._applied_offset = offset
+        self.prev_in_temp = in_temp
+        return goal + offset
 
     def _lowest_heat(self) -> float:
         """ Heater: the climate's min_temp (max_setpoint_drop is for HVAC). """
@@ -2008,7 +2076,8 @@ class Heater:
     def _controller_screens(self, room, mode:str) -> None:
         """ Screens as in classic: an HVAC always tries in cool, else when the room is 0.2 above target, no wind for
             45 min and the outdoor temperature is above screening_temp; a heater uses the classic heater rule (on
-            vacation: room above target, no wind check). When the room is not warm enough, can_close_on_lux is
+            vacation: room above target, no wind check). The target is the controller's when a target_table sets it
+            (_screen_target). When the room is not warm enough, can_close_on_lux is
             cleared (heaters too, so an armed attempt does not close on the next bright moment regardless of the room). """
         if not self.screening or room is None:
             return
@@ -2611,8 +2680,18 @@ class Screen:
                 opened += 1
         return opened
 
+    def _adopt_position(self) -> None:
+        """ The cover had no current_position at startup (unavailable): the first number it reports is taken as the
+            start, once, as a normal startup would have. A cover that never reports one stays as it is. """
+        if self.screen_position is not None:
+            return
+        position = self.ADapi.get_state(self.screen, attribute='current_position', namespace = self.namespace)
+        if isinstance(position, (int, float)) and not isinstance(position, bool):
+            self.screen_position = position
+
     def try_screen_close(self) -> None:
         """ Checks conditions to close screens. """
+        self._adopt_position()
         if (
             self.weather.rain == 0
             and self.weather.wind < self.anemometer_speed_limit
@@ -2640,21 +2719,19 @@ class Screen:
                 self.can_close_on_lux = True
 
     def weather_updated(self, event_name, data, **kwargs) -> None:
-        """ Listens for weather change from the weather app. The Weather app sends None for missing values. """
+        """ Listens for weather change from the weather app. """
+        self.retry_on_weather()
+
+    def retry_on_weather(self) -> None:
+        """ The weather changed (WEATHER_CHANGE, or an own lux, rain or wind sensor): opens when the open conditions
+            say so. Else a screen that waits for lux (can_close_on_lux, armed by a close attempt below lux_close) tries
+            to close again; try_screen_close checks the lux and cloud cover in use now, whatever source they came
+            from, so the event itself need not carry a lux value. """
         if (
             not self.check_if_try_screen_open()
             and self.can_close_on_lux
         ):
-            lux = to_float(data.get('lux'))
-            cloud_cover = to_float(data.get('cloud_cover'))
-            if cloud_cover is None:
-                cloud_cover = self.weather.cloud_cover
-            if (
-                lux is not None
-                and lux >= self.lux_close
-                and cloud_cover < self.cloud_cover_limit
-            ):
-                self.try_screen_close()
+            self.try_screen_close()
 
     def check_if_try_screen_open(self) -> bool:
         """ Checks conditions from configured weather sensors before trying to open or screens. """
@@ -2674,6 +2751,7 @@ class Screen:
 
     def try_screen_open(self) -> None:
         """ Checks conditions to open screens. """
+        self._adopt_position()
         if (
             self.windowsopened() == 0
             and self.screen_position != 100

@@ -499,6 +499,7 @@ class Climate(ad.ADBase):
         for device in self.devices:
             if value >= device.anemometer_speed:
                 device.last_windy_time = now
+                device.tryScreenOpen()   # wind protection at once, as the rain sensor does
 
     def _out_lux_changed(self) -> None:
         """ LUX from the Weather app or own lux sensors, see weather_data.py """
