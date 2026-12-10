@@ -74,6 +74,8 @@ DIAG_KEYS = ('src', 'R', 'in_f', 'rate', 'rate_wide', 'out_slow', 'out_day', 'ex
              'antic', 'step_cap', 'sp_avg', 'boot', 'quick_down', 'floor_heat', 'mode_lost', 'sun_gate')
 SUN_EXTRAPOLATE = (600, 3600)      # sun_entity: the lead position from the reading 10 to 60 min old (no location known)
 WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event when the room is this far below the target (x unit_scale)
+WINDOW_COLD_DROP = 0.5             # owner: ... and the room has fallen this much since the window opened (x unit_scale) ...
+WINDOW_NOTIFY_AFTER = datetime.timedelta(minutes = 15)   # owner: ... and the window has been open this long
 HEAT_RETURN_BELOW = 0.3            # owner: classic HVAC fan_only -> heat when the room is this far below the target (x unit_scale)
 FORECAST_MAX = 72                  # forecast entries kept from one WEATHER_CHANGE event
 
@@ -248,8 +250,12 @@ class Heater:
         self.windowsensors:list = cfg.get('windowsensors') or []
         self.windows_is_open:bool = False
         self.window_last_closed = now - datetime.timedelta(hours = 2)
+        self._window_opened_at = None      # when the open-window event began (the first window of it opened)
+        self._window_open_room = None      # the room at that moment ('Window open' needs a drop from it)
+        self._window_notify_handle = None
         for window in self.windowsensors:
-            if self.ADapi.get_state(window, namespace = self.namespace) == 'on':
+            is_open = self.ADapi.get_state(window, namespace = self.namespace) == 'on'
+            if is_open:
                 self.windows_is_open = True
             self.ADapi.listen_state(self._windowOpened, window,
                 new = 'on',
@@ -265,8 +271,12 @@ class Heater:
                 self.ADapi.log(f"{self.heater}: window sensor {window} has no last_changed. Does it exist?", level = 'WARNING')
                 continue
             last_changed = self.ADapi.convert_utc(last_changed)
+            if is_open and (self._window_opened_at is None or last_changed < self._window_opened_at):
+                self._window_opened_at = last_changed
             if self.window_last_closed < last_changed:
                 self.window_last_closed = last_changed
+        if self.windows_is_open and self._window_opened_at is None:
+            self._window_opened_at = now
 
             # Notifications: once per window event (cold after opening, hot after closing)
         self.getting_cold:float = cfg['getting_cold']
@@ -413,6 +423,13 @@ class Heater:
         if self.windowsopened() != 0:
             if not self.windows_is_open:
                 self.notify_cold_armed = True
+                # the listener fires after the 2 minute delay: the window opened then
+                self._window_opened_at = self.ADapi.datetime(aware=True) - datetime.timedelta(seconds = 120)
+                self._window_open_room = self._room_now()[0]
+                if self._window_notify_handle is not None:
+                    self.ADapi.cancel_timer(self._window_notify_handle, silent = True)
+                self._window_notify_handle = self.ADapi.run_in(self._window_notify_timer,
+                    WINDOW_NOTIFY_AFTER.total_seconds() - 120 + 1)
             self.windows_is_open = True
             self._end_cold_start()
             self.ADapi.run_in(self._set_indoortemp, 1)
@@ -424,6 +441,14 @@ class Heater:
             self.window_last_closed = self.ADapi.datetime(aware=True)
             self.windows_is_open = False
             self.ADapi.run_in(self._set_indoortemp, 60)
+
+    def _window_notify_timer(self, **kwargs) -> None:
+        """ WINDOW_NOTIFY_AFTER after the opening: the 'Window open' check without waiting for a run or a report. """
+        self._window_notify_handle = None
+        if self.windows_is_open and not self._automation_off():
+            room = self._room_now()[0]
+            if room is not None:
+                self._window_notifications(room, self._window_target if self.ctrl is not None else None)
 
     def windowsopened(self) -> int:
         """ Returns number of opened windows """
@@ -1013,9 +1038,9 @@ class Heater:
     # ------------------------------------------------------------------ #
 
     def _window_notifications(self, in_temp, target = None) -> None:
-        """ Once per window event: 'Window open' when a window is open and the room is below the target - 0.3
-            (x unit_scale; owner 2026-11-24, before: below getting_cold with the outdoor temperature below it too, which a
-            22 C room never reached), 'getting hot' after all closed. target: the effective target of the controller;
+        """ Once per window event: 'Window open' when a window has been open WINDOW_NOTIFY_AFTER, the room is below the
+            target - 0.3 and has fallen WINDOW_COLD_DROP since the opening (x unit_scale; owner; before 1.5.1 it came as
+            soon as the room was below the line, so a room already there got it at once), 'getting hot' after all closed. target: the effective target of the controller;
             None: target_indoor_temp, 0.5 lower during daytime_savings. """
         if in_temp is None or self.notify_app is None:
             return
@@ -1026,6 +1051,7 @@ class Heater:
             self.windows_is_open
             and self.notify_cold_armed
             and in_temp < target - WINDOW_COLD_BELOW * self.unit_scale
+            and self._window_cold_due(in_temp)
         ):
             self.notify_app.send_notification(
                 message = f"Window near {self.friendly_name()} is open and the inside temperature is {round(in_temp, 1)}°, target {round(target, 1)}°",
@@ -1047,6 +1073,18 @@ class Heater:
                 also_if_not_home = False
             )
             self.notify_hot_armed = False
+
+    def _window_cold_due(self, in_temp:float) -> bool:
+        """ 'Window open' timing: open at least WINDOW_NOTIFY_AFTER and the room WINDOW_COLD_DROP below its value at the
+            opening (when that is unknown, e.g. open at startup: the first value seen here). """
+        now = self.ADapi.datetime(aware=True)
+        if self._window_open_room is None:
+            self._window_open_room = in_temp
+        if self._window_opened_at is None:
+            self._window_opened_at = now
+        if now - self._window_opened_at < WINDOW_NOTIFY_AFTER:
+            return False
+        return round(self._window_open_room - in_temp, 3) >= WINDOW_COLD_DROP * self.unit_scale
 
     # ------------------------------------------------------------------ #
     # Main cycle
