@@ -40,7 +40,8 @@ import bisect
 import datetime
 import math
 
-from cc_control import ControlConfig, IndoorController, Inputs, ROOM_STALE_S, SHIFT_INCREASE, ls_slope_h
+from cc_control import (ControlConfig, IndoorController, Inputs, ROOM_STALE_S, SHIFT_DAY, SHIFT_INCREASE, TABLE_SEND_HYST,
+                        ls_slope_h)
 from cc_modes import load_translations, mode_matches, track
 from cc_solar import sun_position
 
@@ -82,6 +83,9 @@ WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event 
 WINDOW_COLD_DROP = 0.5             # owner: ... and the room has fallen this much since the window opened (x unit_scale) ...
 WINDOW_NOTIFY_AFTER = datetime.timedelta(minutes = 15)   # owner: ... and the window has been open this long
 HEAT_RETURN_BELOW = 0.3            # owner: classic HVAC fan_only -> heat when the room is this far below the target (x unit_scale)
+MODE_REPEAT = datetime.timedelta(seconds = 60)       # owner 2026-12-18: classic sends the same hvac mode again only after this
+TABLE_ROOM_MAX_AGE = datetime.timedelta(hours = 4)   # owner 2026-12-18: classic table mode uses an old room value (no usable
+                                                     # backup) until it is this old (or room_sensor_stale_minutes, if longer)
 FORECAST_MAX = 72                  # forecast entries kept from one WEATHER_CHANGE event
 
 
@@ -251,6 +255,10 @@ class Heater:
         self._applied_offset:float = 0.0   # offset that is in the climate's setpoint right now (indoor mode)
         self._base_setpoint = None         # setpoint without the offset while a power state is active
         self._last_commanded = None        # last temperature this device sent
+        self._power_run = False            # classic: this run was started by a power-state change (power layer only)
+        self._spend_seen = None            # heat pump: when spend (a target shift there) was last seen applying ...
+        self._spend_ended = None           # ... and when it stopped: the hold after an increase counts from here
+        self._table_sig = None             # table mode: the discrete inputs of the last run (_table_hold)
 
             # Windows
         self.windowsensors:list = cfg.get('windowsensors') or []
@@ -348,12 +356,16 @@ class Heater:
         if state not in POWER_STATES:
             self.ADapi.log(f"{self.heater}: unknown power state '{state}' from {source}.", level = 'WARNING')
             return
-        changed = state != self.power_state
+        old = self.power_state
+        changed = state != old
         self._power_until = self.ADapi.datetime(aware=True) + datetime.timedelta(minutes = valid_minutes)
         self._power_state = state
         self._power_source = source
         if changed:
-            self.ADapi.run_in(self._set_indoortemp, 0)
+            self._spend_now()   # spend that stops applying starts its hold at this moment (heat pump)
+            # owner 2026-12-18: on a heat pump spend is a target shift and rare (1-2 h): its start and end get a full run
+            spend_edge = self.hvac and 'spend' in (old, state)
+            self.ADapi.run_in(self._set_indoortemp, 0, power_run = not spend_edge)
 
     @property
     def power_state(self) -> str:
@@ -377,7 +389,45 @@ class Heater:
         sign = -1 if mode == 'cool' else 1
         if state in ('save', 'reduce'):
             return sign * (self.save_temp_offset if self.save_temp_offset is not None else -0.3)
+        if self._spend_shift():
+            return 0.0   # a heat pump shifts the room instead (as daytime_increasing)
         return sign * self.spend_temp_offset
+
+    def _spend_shift(self) -> bool:
+        """ owner 2026-12-18: on a heat pump spend acts as daytime_increasing (the room held SHIFT_INCREASE warmer, in
+            table mode the table setpoint that much higher; the fan_only line with it, the hold after it), not as
+            spend_temp_offset on the setpoint. Heaters keep the offset. """
+        return self.hvac and self.power_state == 'spend'
+
+    def _shift(self, value:float) -> float:
+        """ A period shift (daytime_increasing / spend SHIFT_INCREASE, daytime_savings SHIFT_DAY) in the device unit
+            (owner 2026-12-18: converted for Fahrenheit, as the adaptive target shifts). """
+        return value * self.unit_scale
+
+    def _spend_now(self) -> None:
+        """ Heat pump: when spend stops applying (the state changes or expires, or daytime_savings replace it) the hold
+            after an increase follows (_after_increase), from that moment: the expiry or the savings clock start when that
+            came first. An HVAC in fan_only then gets none. Memory only, as a hold started by an event. """
+        if not self.hvac:
+            return
+        now = self.ADapi.datetime()
+        if self._spend_shift() and not self.DaytimeSaving():
+            self._spend_seen = now
+            self._spend_ended = None
+            return
+        if self._spend_seen is None:
+            return
+        seen, self._spend_seen = self._spend_seen, None
+        expired = None
+        if self._power_until is not None:
+            expired = now - (self.ADapi.datetime(aware=True) - self._power_until)
+        moments = [t for t in (expired, self._savings_start(seen)) if t is not None and seen <= t <= now]
+        if self.ADapi.get_state(self.heater, namespace = self.namespace) == 'fan_only':
+            return
+        since = min(moments) if moments else now
+        self._spend_ended = since
+        if self.controller == 'adaptive' and since + self.increase_hold > now:
+            self.ADapi.run_in(self._hold_end, math.ceil((since + self.increase_hold - now).total_seconds()))
 
     # ------------------------------------------------------------------ #
     # Listeners
@@ -552,6 +602,7 @@ class Heater:
             self.ADapi.cancel_timer(self._run_timer, silent = True)
             self._run_timer = None
         self._increasing_now()
+        self._spend_now()
 
     def _window_temp_reported(self, entity, attribute, old, new, **kwargs) -> None:
         """ window_sensor_temp: a run when the value moved window_trigger_delta since the run that last used it. """
@@ -962,6 +1013,8 @@ class Heater:
         if self.increase_hold.total_seconds() <= 0:
             return False
         now = self.ADapi.datetime()
+        if self._spend_ended is not None and self._spend_ended <= now < self._spend_ended + self.increase_hold:
+            return True   # heat pump: spend acts as an increase, and so does its end (_spend_now)
         for index, daytime in enumerate(self.daytime_increasing):
             since = self._increase_ended.get(index)
             if since is not None and since <= now < since + self.increase_hold:
@@ -1158,6 +1211,7 @@ class Heater:
     def _set_indoortemp(self, **kwargs) -> None:
         if 'classic_only' not in kwargs:
             self._mark_run()
+            self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
@@ -1176,16 +1230,21 @@ class Heater:
         if heater_temp is None:
             return
         self._window_notifications(in_temp)
+        if self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off':
+            # owner 2026-12-18: an off heater is left alone, as in table mode. Setpoints sent to it climbed while the room
+            # cooled, and the top value was learned. A cold start ends: the heater was turned off.
+            self._end_cold_start()
+            return
 
         shifted = False   # target moved by daytime increasing/saving: do not learn the setpoint
         doDaytimeIncreasing, afterDaytimeIncrease = self.DaytimeIncreasing()
         saving = self.DaytimeSaving()
         if doDaytimeIncreasing and not saving:   # savings replace an increase, they do not add to it
-            in_temp -= SHIFT_INCREASE
+            in_temp -= self._shift(SHIFT_INCREASE)
             shifted = True
 
         if saving:
-            in_temp += 0.5
+            in_temp += self._shift(SHIFT_DAY)
             shifted = True
         else:
             # Correct indoor temp when high amount of wind
@@ -1216,8 +1275,6 @@ class Heater:
         elif self._vacation_ended:
             new_temperature = self._after_vacation(in_temp)
         else:
-            if self._cold_start and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off':
-                self._end_cold_start()
             new_temperature = self._after_window(in_temp)
             if new_temperature is None:
                 new_temperature = self._indoor_setpoint(heater_temp = heater_temp, in_temp = in_temp)
@@ -1258,6 +1315,10 @@ class Heater:
             self._clear_power_offset()
             if cold:
                 return self._cold_start_step(base, in_temp)
+            if self._power_run and mode == 'heat':
+                # owner 2026-12-18: a run started by a power-state change only takes the offset off. The room adjustment
+                # stays with the other runs: each run adds the whole room error, so a state that flips would multiply it.
+                return round_half(base)
             new_temperature = self.adjust_set_temperature_by(heater_set_temp = base, in_temp = in_temp)
             if self.target_mode != 'indoor':
                 return new_temperature
@@ -1697,6 +1758,7 @@ class Heater:
     def _apply_reduce(self) -> None:
         """ Overconsumption and open windows: the lowest of the save and the vacation temperature
             (stops the heater drawing power fastest). Only sent when the setpoint is above the save temperature. """
+        self._table_sig = None   # the first normal table run after this sends at once (_table_hold)
         if self.ADapi.get_state(self.heater, namespace = self.namespace) not in ('heat', 'cool'):
             return
         save_temp, new_temp = self._reduce_temperatures()
@@ -1715,8 +1777,9 @@ class Heater:
         return save_temp, min(save_temp, vacation_temp)
 
     def _table_setpoint(self, in_temp, vacation:bool, room = None) -> float:
-        """ Setpoint from the table, weather, window/indoor sensors, power state and daytime savings. room: the room
-            sensor's value (None without one: in_temp may then be the climate's own reading), for the window part. """
+        """ Setpoint from the table, weather, window/indoor sensors, power state and daytime savings. in_temp: the room
+            reading for the 'room above target' part, None leaves that part out (never the climate's own reading: on
+            a floor thermostat that is the floor). room: the room sensor's value, for the window part. """
         target_temp = self.current_target_temp_entry()
         new_temperature = self._table_base(target_temp)
         vacation_temp = self.getVacationTemp(current_target_temp = new_temperature, target_temp = target_temp)
@@ -1752,9 +1815,13 @@ class Heater:
         elif self.DaytimeSaving():
             new_temperature = self.getSaveTemp(current_target_temp = new_temperature, target_temp = target_temp)
 
-        # Low price for electricity or solar power
+        # Low price for electricity or solar power. A heat pump (owner 2026-12-18): the daytime_increasing shift instead of
+        # spend_temp_offset, and daytime savings win over it as over an increase
         if state == 'spend':
-            new_temperature += self.spend_temp_offset
+            if not self._spend_shift():
+                new_temperature += self.spend_temp_offset
+            elif not self.DaytimeSaving():
+                new_temperature += self._shift(SHIFT_INCREASE)
 
         # Avoid setting lower temp than vacation and the climate's minimum
         if new_temperature < vacation_temp:
@@ -1793,8 +1860,16 @@ class Heater:
         if heater_temp is None:
             heater_temp = self.target_heater_temp
         room = self.get_in_temp()
+        if (
+            room is not None
+            and self._in_source == 'primary'
+            and self._sensor_age(self.indoor_sensor_temp) >= max(TABLE_ROOM_MAX_AGE, self.room_stale)
+        ):
+            room = None    # a sensor silent this long (no usable backup): the run has no room value
         if room is not None:
             self._record_room()    # the room trend for the window correction (_sun_share)
+        # The climate's own reading is for the window notifications only. The setpoint is the table's: a room sensor
+        # only stops the room getting too hot (the thermostat's own sensor would flip the setpoint around the target)
         in_temp = room
         if in_temp is None:
             in_temp = to_float(self.ADapi.get_state(self.heater, attribute = 'current_temperature', namespace = self.namespace))
@@ -1813,9 +1888,20 @@ class Heater:
             return
         self._table_screens(room)
 
-        new_temperature = self._table_setpoint(in_temp, vacation = self.vacation_state, room = room)
-        if heater_temp != round_half(new_temperature):
+        new_temperature = self._table_setpoint(room, vacation = self.vacation_state, room = room)
+        hold = self._table_hold(heater_temp, new_temperature)
+        if heater_temp != round_half(new_temperature) and not hold:
             self._send_temperature(round_half(new_temperature))
+
+    def _table_hold(self, heater_temp:float, new_temperature:float) -> bool:
+        """ Table mode (owner 2026-12-18): the setpoint is kept while the value is within TABLE_SEND_HYST of it, so a noisy
+            room sensor near the target cannot flip it at a .25 / .75 boundary. A run in which vacation, the power state,
+            daytime savings, the table entry, the heater target or rain / wind changed, or the first after the window /
+            reduce path, sends at once as before. """
+        sig = (self.vacation_state, self.power_state, self.DaytimeSaving(), self.find_target_temperatures(),
+               self.target_heater_temp, self.weather.rain >= self.rain_level or self.weather.wind >= self.anemometer_speed)
+        changed, self._table_sig = sig != self._table_sig, sig
+        return not changed and abs(new_temperature - heater_temp) <= TABLE_SEND_HYST * self.unit_scale
 
     # ------------------------------------------------------------------ #
     # Indoor controller (controller: shadow / adaptive, cc_control.py)
@@ -2196,6 +2282,7 @@ class Aircondition(Heater):
         self._last_heat_setpoint_before_lowering = None   # setpoint before it was lowered for an overshoot instead of fan_only
         self._last_mode_change = None      # when the hvac mode last changed (set by the app or seen at a run)
         self._mode_seen = None
+        self._mode_sent = self._mode_sent_at = None   # classic: the last mode command and when (MODE_REPEAT)
         super().__init__(app, cfg)
 
         try:
@@ -2223,14 +2310,26 @@ class Aircondition(Heater):
         self._setup_controller(cfg)
         self._setup_run_triggers()
 
-    def _set_hvac_mode(self, mode:str) -> None:
+    def _set_hvac_mode(self, mode:str) -> bool:
+        """ Sends the mode; returns whether it was sent. Classic and shadow (owner 2026-12-18): not the same mode again
+            within MODE_REPEAT. A unit that reports its new mode late made the re-run after a switch send it every 5 s. """
+        now = self.ADapi.datetime(aware=True)
+        if (
+            self.controller != 'adaptive'
+            and mode == self._mode_sent
+            and self._mode_sent_at is not None
+            and now - self._mode_sent_at < MODE_REPEAT
+        ):
+            return False
         self.ADapi.call_service('climate/set_hvac_mode',
             entity_id = self.heater,
             hvac_mode = mode,
             namespace = self.namespace
         )
-        self._last_mode_change = self.ADapi.datetime(aware=True)
+        self._last_mode_change = now
         self._mode_seen = mode
+        self._mode_sent, self._mode_sent_at = mode, now
+        return True
 
     def _heat_setpoint(self, heater_temp:float, in_temp:float, real_in_temp:float) -> float:
         if self.target_mode == 'table':
@@ -2279,8 +2378,11 @@ class Aircondition(Heater):
             before, with the learned setpoint + offset as the ceiling (after an app restart only the latter). Without a
             valid learned setpoint (owner): the setpoint held in heat before, after an app restart the climate's
             present setpoint, no offset; when that is the boost of a cold start that ended early (a window), the cold
-            start's way down instead. Never below _lowest_heat(). """
+            start's way down instead. Never below _lowest_heat(). Sent also when the unit already holds that value, on
+            purpose: the mode command alone does not set the temperature, so the climate picks up the right one. """
         if self.target_mode != 'indoor':
+            # Table mode too, by design: fan_only means the room is warm, so the way back to heat starts at the setpoint
+            # minus 1 and the next run brings the table value, slowly.
             super()._setHeatingTempFromPersisten(**kwargs)
             return
         temp, valid_temp_data = self._getHeatingTempFromPersisten()
@@ -2317,13 +2419,31 @@ class Aircondition(Heater):
                 self._last_heat_setpoint_before_lowering = None
         return max(new_temperature, self._lowest_heat())
 
+    def _period_shift(self) -> float:
+        """ How far a period moves the target, the shifts the heat side puts on the room value: daytime_savings -SHIFT_DAY
+            (they replace an increase and spend), daytime_increasing or spend +SHIFT_INCREASE (one shift), else 0. """
+        if self.DaytimeSaving():
+            return -self._shift(SHIFT_DAY)
+        if self._increasing_now() or self._spend_shift():
+            return self._shift(SHIFT_INCREASE)
+        return 0.0
+
     def _fan_only_now(self, heater_temp:float) -> bool:
-        """ heat -> fan_only at target + 0.6: at once with has_fireplace, in table mode and in a power state. Else only
+        """ heat -> fan_only at target + 0.6: at once with has_fireplace, in table mode and in save / reduce. Else only
             when the setpoint is at _lowest_heat() or the room still rises FAN_RISE per hour; until then the setpoint
             is lowered by the computed adjustment and the unit stays in heat. """
-        if self.has_fireplace or self.target_mode != 'indoor' or self.power_state != 'normal':
-            return True
-        return heater_temp <= self._lowest_heat() or self._room_rate() >= FAN_RISE * self.unit_scale
+        if self.has_fireplace or self.target_mode != 'indoor' or (self.power_state != 'normal' and not self._spend_shift()):
+            return True   # spend: a target shift on a heat pump in indoor mode, the normal rules (as an increase)
+        return heater_temp <= self._lowest_heat() or self._room_rise() >= FAN_RISE * self.unit_scale
+
+    def _room_rise(self) -> float:
+        """ 'The room still rises' for heat -> fan_only: the lower of the room trend with and without the newest report
+            (as adaptive), so one report that jumps (a sensor in the air flow) is not a rise. 0 when either is unknown. """
+        hist = self._room_hist.get(self._in_source, [])
+        now = self.ADapi.datetime(aware=True)
+        rates = [ls_slope_h(h, now, TREND_WINDOW.total_seconds(), TREND_MIN_SPAN.total_seconds(), TREND_MIN_POINTS)
+                 for h in (hist, hist[:-1])]
+        return min(0.0 if r is None else r for r in rates)
 
     def _may_learn(self) -> bool:
         """ No learning within LEARN_AFTER_MODE_CHANGE of a mode change (cycling heat / fan_only teaches too high
@@ -2424,6 +2544,7 @@ class Aircondition(Heater):
     def _set_indoortemp(self, **kwargs) -> None:
         if 'classic_only' not in kwargs:
             self._mark_run()
+            self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
@@ -2450,6 +2571,8 @@ class Aircondition(Heater):
 
         self._silence()
         self._window_notifications(real_in_temp)
+        if self.target_mode == 'table' and (ac_state != 'heat' or self.windows_is_open or self.vacation_state):
+            self._table_sig = None   # the first normal heat run after this sends at once (_table_hold)
 
         if ac_state == 'heat':
             if heater_temp is None:
@@ -2464,12 +2587,12 @@ class Aircondition(Heater):
             shifted = False
             doDaytimeIncreasing, afterDaytimeIncrease = self.DaytimeIncreasing()
             saving = self.DaytimeSaving()
-            if doDaytimeIncreasing and not saving:   # savings replace an increase, they do not add to it
-                in_temp -= SHIFT_INCREASE
+            if (doDaytimeIncreasing or self._spend_shift()) and not saving:   # savings replace an increase (and spend);
+                in_temp -= self._shift(SHIFT_INCREASE)                       # spend with an increase: one shift
                 shifted = True
 
             if saving:
-                in_temp += 0.5
+                in_temp += self._shift(SHIFT_DAY)
                 shifted = True
             else:
                 # Correct indoor temp when high amount of wind
@@ -2503,8 +2626,10 @@ class Aircondition(Heater):
                 new_temperature = self._after_vacation(in_temp)
             else:
                 new_temperature = self._heat_setpoint(heater_temp, in_temp, real_in_temp)
+                if self.target_mode == 'table' and self._table_hold(heater_temp, new_temperature):
+                    new_temperature = heater_temp
                 learn = self.target_mode == 'indoor' and not shifted and self.power_state == 'normal'
-                if self.target_mode == 'indoor' and self.power_state == 'normal':
+                if self.target_mode == 'indoor' and (self.power_state == 'normal' or self._spend_shift()):
                     new_temperature = self._heat_limits(heater_temp, in_temp, new_temperature)
 
                 # Check if there is a need to boost the ac when windy
@@ -2541,8 +2666,8 @@ class Aircondition(Heater):
                         and not afterDaytimeIncrease
                     ):
                         if self._fan_only_now(heater_temp):
-                            self._set_hvac_mode('fan_only')
-                            self.ADapi.run_in(self._set_indoortemp, 5) # To set silence to new fan mode, if time for it
+                            if self._set_hvac_mode('fan_only'):
+                                self.ADapi.run_in(self._set_indoortemp, 5) # To set silence to new fan mode, if time for it
                             return
                         # Lower by the computed adjustment, not below the lowest setpoint
                         lowered = min(heater_temp, max(new_temperature, self._lowest_heat()))
@@ -2567,11 +2692,11 @@ class Aircondition(Heater):
 
             doDaytimeIncreasing, afterDaytimeIncrease = self.DaytimeIncreasing()
             saving = self.DaytimeSaving()
-            if doDaytimeIncreasing and not saving:
-                in_temp += SHIFT_INCREASE
+            if (doDaytimeIncreasing or self._spend_shift()) and not saving:
+                in_temp += self._shift(SHIFT_INCREASE)
 
             if saving:
-                in_temp -= 0.5
+                in_temp -= self._shift(SHIFT_DAY)
             else:
                 # Wind/rain: same direction as in heating, less cooling needed (deliberate)
                 if self.ADapi.datetime(aware=True) - self.last_windy_time < datetime.timedelta(minutes = 30):
@@ -2630,9 +2755,11 @@ class Aircondition(Heater):
                     if set_cool:
                         self._set_hvac_mode('cool')
 
-                elif in_temp <= self.target_indoor_temp - HEAT_RETURN_BELOW * self.unit_scale:
-                    # owner: back to heat at target - 0.3, as the adaptive band floor (was: at target)
-                    self._set_hvac_mode('heat')
+                elif in_temp <= self.target_indoor_temp + self._period_shift() - HEAT_RETURN_BELOW * self.unit_scale:
+                    # owner: back to heat at target - 0.3, as the adaptive band floor (was: at target); the target moved
+                    # by the period as on the heat side (owner 2026-12-18)
+                    if not self._set_hvac_mode('heat'):
+                        return   # sent within MODE_REPEAT: the setpoint run is already on its way
                     # Set new temperature after change to heating
                     if self._vacation_ended:
                         self.ADapi.run_in(self._set_indoortemp, 10)   # the heat run starts after the vacation
@@ -2644,12 +2771,12 @@ class Aircondition(Heater):
                     in_temp <= self.target_indoor_temp -5
                     or in_temp <= self.vacation_temp + 2
                 ):
-                    self._set_hvac_mode('heat')
                     # Set new temperature after change to heating
-                    self.ADapi.run_in(self._set_indoortemp, 20)
+                    if self._set_hvac_mode('heat'):
+                        self.ADapi.run_in(self._set_indoortemp, 20)
                 elif in_temp > self.max_vacation_temp:
-                    self._set_hvac_mode('cool')
-                    self.ADapi.run_in(self._set_indoortemp, 20)
+                    if self._set_hvac_mode('cool'):
+                        self.ADapi.run_in(self._set_indoortemp, 20)
             self._vacation_ended = False   # still fan_only (room above target, or a window open): no start after the vacation
 
             if self.weather.out_temp > float(self.screening_temp):

@@ -18,8 +18,8 @@
     it the setpoint steps down at once, and an HVAC never stays in fan_only / cool below the band with the windows shut.
     With a learned hold (setpoint - target_eff that held the room, by outdoor temperature and weather class) ff is
     blended toward it by n / (n + N_PRIOR); push = learned gain x deficit during a recovery episode (0 until learned).
-    The power-state layer (with the comfort guard), the window/vacation overrides and the HVAC mode choice
-    sit on top. Normal changes: at most one per MIN_CHANGE_S; in heat an increase is at most STEP_UP (STEP_UP_EDGE at a
+    The power-state layer (with the comfort guard; on an HVAC spend is the daytime_increasing shift of target_eff
+    instead), the window/vacation overrides and the HVAC mode choice sit on top. Normal changes: at most one per MIN_CHANGE_S; in heat an increase is at most STEP_UP (STEP_UP_EDGE at a
     period start or end), a learned sun ahead can hold it back, a decrease goes straight to the computed value.
 
     Nothing here is tuned to one house: the window baseline and the internal-sensor bias are learned by
@@ -34,7 +34,7 @@ import bisect
 import datetime
 import math
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # ---------------------------------------------------------------------------------------------------- #
 # Constants. [tuned] = chosen by a scripted search in a thermal simulation of rooms fitted to measured history;
@@ -60,8 +60,8 @@ COLD_START_MAX = 6.0            # (deg) owner: ... at target_eff + the deficit, 
                                 #    once and held ...
 COLD_BACK_WITHIN = 1.0          # (deg) owner: ... until the room is this close to target_eff ...
 COLD_START_MAX_H = 8            # owner: ... or this many hours (safety); then one move to sp_ctrl, the integral set to it
-POWER_END_HOLD_S = 3600         # no automatic heat -> fan_only this long after a power state ended (the room was
-                                #    moved on purpose by spend; without this a small room went to fan_only right after spend)
+POWER_END_HOLD_S = 3600         # no automatic heat -> fan_only this long after a power state (save / reduce) ended. On a
+                                #    heat pump spend is a target shift since 1.5.1, with the hold after an increase instead
 DB_ABOVE = 0.1                  # (deg) deadband (cooling, table trim): integrate when the room is above target_eff by more than
 DB_BELOW = 0.25                 # (deg) ... this or below it by more than this. Heating uses the band, BAND_LOW / BAND_HYST
 I_CLAMP = 6.0                   # (deg) integral bound (floor thermostats read 5+ above the room)
@@ -96,6 +96,9 @@ COMFORT_GUARD = 1.5             # (deg) owner: power-state offset dropped when t
 SOLAR_MAX = 3.0                 # (deg) cap of the sun term (as the table cap)
 WINDOW_OFFSET = -3.0            # (deg) fallback prior of the window baseline when window_offset is not set
 TABLE_ADJ_MAX = 3.0             # (deg) table mode: sun + room-above-target correction cap (as classic)
+TABLE_SEND_HYST = 0.35          # (deg) owner 2026-12-18, table mode (both controllers): a new setpoint only when the value is
+                                #    more than this from the climate's (0.25 rounding + 0.1); vacation, power state, savings,
+                                #    table entry, heater target, rain / wind changes and the window / reduce path send at once
 TRIM_CLAMP = 2.0                # (deg) table mode: trim integral bound. Fixed on purpose: the classic controller is the way to
                                 #    run a table without the trim
 DAY_TAU_S = 24 * 3600           # out_day filter (target_table)
@@ -657,6 +660,7 @@ class IndoorController:
         self.i_term = 0.0
         self.i_cool = 0.0
         self.trim_i = 0.0
+        self.table_sig = None             # table mode: the discrete inputs of the last run (TABLE_SEND_HYST)
         self.ff_prev = None
         self.ff_ok_prev = None
         self.ff_jump = 0.0                # the change of the feed-forward the integral took over this run
@@ -1465,6 +1469,10 @@ class IndoorController:
         """ One control run. Returns the commands; the caller sends hvac_mode first, then temperature. """
         d = Decision()
         now, cfg = inp.now, self.cfg
+        if cfg.kind == 'hvac' and inp.power_state == 'spend':
+            # owner 2026-12-18: on a heat pump spend acts as daytime_increasing (one target shift with an increase,
+            # savings win), not as a setpoint offset. The hold after it comes from the device (after_increase).
+            inp = replace(inp, power_state = 'normal', increasing = True)
         dt_s = 720.0 if self.last_run is None else clamp((now - self.last_run).total_seconds(), 0.0, 6 * 3600.0)
         self.last_run = now
         self.mode_lost = False
@@ -1710,10 +1718,9 @@ class IndoorController:
         active, edge = self._power_layer(d, inp, tgt, 'heat')
         if cfg.kind == 'hvac':
             if src in ('primary', 'backup'):
-                extra = cfg.spend_temp_offset if (inp.power_state == 'spend' and active) else 0.0
                 held = self.pw_ended is not None and (now - self.pw_ended).total_seconds() < POWER_END_HOLD_S
                 rising = self.rise_fan is not None and self.rise_fan >= FAN_RISE * s    # owner: over the last 30 min
-                if (self.in_f > tgt + FAN_ABOVE * s + extra and (cfg.has_fireplace or sp_ctrl <= lo + 1e-9 or rising)
+                if (self.in_f > tgt + FAN_ABOVE * s and (cfg.has_fireplace or sp_ctrl <= lo + 1e-9 or rising)
                         and not held and (inp.since_windy_s is None or inp.since_windy_s > FAN_WIND_S)
                         and self._mode_time_ok(now)):
                     if self._increase_hold(inp, tgt, solar):
@@ -1900,8 +1907,8 @@ class IndoorController:
     def _table(self, d, inp, now, dt_s, R, src, base, solar, rate, windy, raining):
         """ Heater table mode with the adaptive trim: table base + rain/wind 1 -
             min(3, sun + room above target) + trim_i, then save / spend / vacation / min_temp as classic. The
-            room term uses R_used (an estimate counts); without any room value it is dropped (classic counts the
-            climate's current_temperature as the room then, which on a floor thermostat is the floor). """
+            room term uses R_used (an estimate counts); without any room value it is dropped, as in classic (the
+            climate's current_temperature is not the room: on a floor thermostat it is the floor). """
         cfg, s = self.cfg, self.s
         if inp.out_temp is None or inp.hvac_mode in (None, 'off'):
             return
@@ -1909,6 +1916,7 @@ class IndoorController:
         tb = self._table_base(e)
         save_t, vac_t = self._save_temp(tb, e), self._vacation_temp(tb, e)
         if inp.power_state == 'reduce' or inp.windows_open:
+            self.table_sig = None
             if inp.setpoint is None:
                 self._send(d, inp, now, cfg.min_temp, bypass = True)
             elif inp.setpoint > save_t:
@@ -1933,5 +1941,11 @@ class IndoorController:
             sp += cfg.spend_temp_offset
         sp = max(sp, vac_t, cfg.min_temp)
         d.diag.update(mode = 'table', target_eff = base, trim = self.trim_i, room_term = room_term, sp_ctrl = sp)
-        if inp.setpoint is None or round_half(sp) != inp.setpoint:
+        # owner 2026-12-18: a new setpoint only when sp is more than TABLE_SEND_HYST from the climate's, so a noisy room
+        # near the target cannot flip it at a .25 / .75 boundary; a run where a discrete input changed sends at once
+        sig = (inp.vacation, inp.power_state, bool(inp.saving), e.get('out'), cfg.target_heater_temp,
+               bool(inp.raining or inp.wind_now))
+        changed, self.table_sig = sig != self.table_sig, sig
+        if inp.setpoint is None or (round_half(sp) != inp.setpoint
+                                    and (changed or abs(sp - inp.setpoint) > TABLE_SEND_HYST * s)):
             self._send(d, inp, now, sp, bypass = True)
