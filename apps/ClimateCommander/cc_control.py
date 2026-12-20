@@ -687,6 +687,8 @@ class IndoorController:
         self.started = False              # bumpless start done
         self.vac_prev = None              # vacation flag of the last run (memory only: no cold start after a restart)
         self.vac_end = False              # this run is the first one after a vacation ended
+        self.after_off = False            # memory only: the first run after the device turned the climate on again at the
+                                          # vacation end (vacation_keep_off): no QUICK_MODE_S wait at the band floor
         self.base_tgt = None              # the target of the last run without its shifts: target_indoor_temp or the target_table
                                           # entry (memory only). The device compares the room with it for the screens
         self.cold_start = None            # when the cold start after a vacation began (memory only)
@@ -1275,6 +1277,8 @@ class IndoorController:
         """ owner (hard rule): with the windows shut and no vacation the room never stays BAND_LOW below target_eff
             without heating. An HVAC in fan_only or cool goes to heat at in_f <= target_eff - BAND_LOW after QUICK_MODE_S in
             the mode, whatever the sun term, MODE_MIN_S, the hold after a power state or wind say; on an estimate too.
+            owner 2026-12-20: in the first run after the device turned the climate on again at the vacation end
+            (after_off) without that wait, so heat and the cold start come at once.
             Watchdog: below that line for WATCHDOG_S in fan_only / cool (the unit did not take heat, for any reason):
             heat is forced at every run, one WARNING per incident. True when it switched to heat. """
         s = self.s
@@ -1291,7 +1295,8 @@ class IndoorController:
             self.below_line_since = now
         below_s = (now - self.below_line_since).total_seconds()
         watchdog = below_s >= WATCHDOG_S - 1
-        rule = src is not None and (self.mode_since is None or (now - self.mode_since).total_seconds() >= QUICK_MODE_S - 1)
+        rule = src is not None and (self.after_off or self.mode_since is None
+                                    or (now - self.mode_since).total_seconds() >= QUICK_MODE_S - 1)
         if not (rule or watchdog):
             return False
         ff, _ = self._ff_hold(self._ff(base, windy, raining), windy, raining)
@@ -1526,6 +1531,7 @@ class IndoorController:
             self._fan_only(*args)
         elif inp.hvac_mode == 'heat':
             self._heat(*args)
+        self.after_off = False
         if self.sun_room is not None:
             d.diag.update(solar_used = round(self.sun_used, 3), sun_room = round(self.sun_room, 3))
         if self.last_save is None or (now - self.last_save).total_seconds() >= SAVE_EVERY_S:
@@ -1615,19 +1621,28 @@ class IndoorController:
             self.last_commanded = inp.setpoint
         self.started = True
 
-    def resume(self, now):
+    def resume(self, now, vacation = False):
         """ After the device's manual mode (owner 2026-12-20: a setpoint or mode changed by hand is held, update() is not
             called meanwhile). The next run starts as after a restart (_bumpless with first: the integral holds the
             climate's setpoint, or starts at 0 with the room far from target, so the output stage brings the setpoint up
             at its normal pace; _pi does not integrate over the gap since the last run). No recovery episode, band or
             average-setpoint time spans the time in manual mode, and the setpoint counts as new, so the hold learning
-            cannot take the hand setpoint. """
+            cannot take the hand setpoint.
+            vacation (owner 2026-12-20): the climate was kept off for a vacation (vacation_keep_off, no update() meanwhile).
+            The next run is the vacation end (vac_end: the cold start), and an HVAC turned on into fan_only goes to heat
+            at the band floor without the QUICK_MODE_S wait (after_off). The band-floor time from before the vacation is
+            forgotten. """
         self.started = False
         self.ep = self.below_since = self.band_since = self.band_tgt = None
         self.sp_avg_t = None
         self.sp_since = now
         self.hold_off = now
         self.quick_rep = None
+        if vacation:
+            self.vac_prev = True
+            self.after_off = True
+            self.mode_cmd = self.below_line_since = None
+            self.watch_armed = True
 
     def _manual(self, d, inp, mode = 'heat'):
         """ A setpoint that is not the last one sent was changed by hand (or by another app): follow it. Not while

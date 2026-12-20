@@ -96,6 +96,8 @@ MANUAL_ECHO_S = 120                # ... and changed more than this after the de
                                    #    climate showing, or answering, what the device sent)
 MANUAL_END_CLOCK = 4               # (hour) manual mode ends here, or when the daytime_savings that apply then stop applying
 MANUAL_MODES = ('heat', 'cool', 'fan_only')   # HVAC: a change between these by hand starts manual mode (off does not)
+TURN_ON_WAIT_S = 600               # owner 2026-12-20, vacation_keep_off: a climate turned on at the vacation end that still
+                                   #    reports off this long after is left off (one WARNING)
 
 
 def round_half(value: float) -> float:
@@ -205,6 +207,9 @@ class Heater:
             self.vacation_temp = 10
         self.vacation_keep_off:bool = cfg['vacation_keep_off']
         self.off_retry_count:int = 3
+        self._kept_off:bool = False        # this app turned the climate off for this vacation (vacation_keep_off), memory only ...
+        self._turn_on_pending = None       # ... turned on at the vacation end and still off: the timer of the give-up
+        self._resume_after_off:bool = False   # the controller did not run while the climate was kept off: it resumes next run
         self.cold_start_deficit:float = cfg.get('cold_start_deficit') or 2.0 * self.unit_scale
         self._vacation_ended:bool = False  # vacation went from on to off: the next run starts the heating (indoor mode)
         self._cold_start:bool = False      # the cold start setpoint after a vacation is held (memory only)
@@ -346,6 +351,10 @@ class Heater:
             self.ADapi.listen_state(self._vacationStateListen, self.vacation_entity,
                 namespace = self.namespace
             )
+            if self.vacation_keep_off:   # only a climate kept off is turned on again (_turn_on_after_vacation)
+                self.ADapi.listen_state(self._turned_on_seen, self.heater,
+                    namespace = self.namespace
+                )
 
             # Manual mode (owner 2026-12-20): a setpoint or HVAC mode changed by hand is held until the next morning
         self.manual_control = cfg.get('manual_control')   # optional input_boolean, created by the user in Home Assistant
@@ -472,6 +481,13 @@ class Heater:
     def _vacationStateListen(self, entity, attribute, old, new, **kwargs) -> None:
         if new == 'on' and not self.vacation_state:
             self._heat_setpoint_before_vacation = self._held_heat_setpoint()
+        if new == 'on' and old == 'off':
+            # a new vacation (not the entity coming back after a Home Assistant restart); a climate whose turn-on after the
+            # last one is still waiting was kept off by this app
+            self._kept_off = self._turn_on_pending is not None
+            if self._turn_on_pending is not None:
+                self.ADapi.cancel_timer(self._turn_on_pending, silent = True)
+                self._turn_on_pending = None
         self.vacation_state = new == 'on'
         self.off_retry_count = 3
         if new == 'on':
@@ -479,6 +495,10 @@ class Heater:
             self._forget_window_return()
         elif old == 'on' and new == 'off':
             self._note_vacation_end()
+            kept, self._kept_off = self._kept_off, False
+            if kept and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off':
+                self._turn_on_after_vacation()
+                return   # the run comes 5 s after the climate reports that it is on (_turned_on_seen)
         if (
             self.target_mode == 'table'
             and new == 'off'
@@ -492,6 +512,97 @@ class Heater:
                 namespace = self.namespace
             )
         self.ADapi.run_in(self._set_indoortemp, 5)
+
+    # ------------------------------------------------------------------ #
+    # vacation_keep_off (owner 2026-12-20: every mode)
+    # ------------------------------------------------------------------ #
+
+    def _vacation_keep_off_run(self, state) -> bool:
+        """ owner 2026-12-20: with vacation_keep_off the climate is off on vacation in every mode (heat pumps: no heat and
+            no cooling either, no frost protection). Up to 4 turn-off attempts per vacation, a climate turned on again
+            after that is left on. An open window or a power state changes nothing. The screens keep the vacation rule.
+            True when the run ends here. """
+        if not (self.vacation_state and self.vacation_keep_off):
+            return False
+        if state is None or state in UNAVAIL:
+            return True
+        if state != 'off':
+            if self.off_retry_count >= 0:
+                self._note_write()
+                self.ADapi.call_service('climate/turn_off',
+                    entity_id = self.heater,
+                    namespace = self.namespace
+                )
+                self.off_retry_count -= 1
+                self._kept_off = True
+                if self.hvac:
+                    self._mode_sent, self._mode_sent_at = 'off', self.ADapi.datetime(aware=True)
+        elif not self._kept_off and self._off_since_vacation():
+            self._kept_off = True   # turned off by this app before a restart
+        self._keep_off_screens()
+        return True
+
+    def _off_since_vacation(self) -> bool:
+        """ The climate went off after the vacation began, so this app turned it off (the note is memory only). A climate
+            turned off before the vacation is not counted: it stays off at the end. """
+        try:
+            off_at = self.ADapi.convert_utc(self.ADapi.get_state(self.heater, attribute = 'last_changed', namespace = self.namespace))
+            vac_at = self.ADapi.convert_utc(self.ADapi.get_state(self.vacation_entity, attribute = 'last_changed', namespace = self.namespace))
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return off_at >= vac_at
+
+    def _keep_off_screens(self) -> None:
+        """ Screens while the climate is kept off: the vacation rule of the runs (room above the target and outdoor above
+            screening_temp: close, the screen checks the sun; else no waiting for lux). """
+        room = self._screen_room()[0]
+        if not self.screening or room is None or self.target_indoor_temp is None:
+            return
+        if self._heater_room_warm(room):
+            if self.weather.out_temp > self.screening_temp:
+                for s in self.screening:
+                    s.try_screen_close()
+        else:
+            for s in self.screening:
+                s.can_close_on_lux = False
+
+    def _turn_on_after_vacation(self) -> None:
+        """ owner 2026-12-20: at the vacation end a climate this app kept off is turned on: a heater in heat, a heat pump in
+            fan_only (no heat, no cooling), where the run after it picks heat (cold start), cool or fan_only from the room.
+            That run comes 5 s after the climate reports that it is on (_turned_on_seen); until then runs wait, so the
+            start after the vacation is not lost. """
+        mode = 'fan_only' if self.hvac else 'heat'
+        self._turn_on_pending = self.ADapi.run_in(self._turn_on_gave_up, TURN_ON_WAIT_S)
+        if self.hvac:
+            self._mode_sent = None   # the turn-on is never held back by MODE_REPEAT
+            self._set_hvac_mode(mode)
+        else:
+            self._note_write()
+            self.ADapi.call_service('climate/set_hvac_mode',
+                entity_id = self.heater,
+                hvac_mode = mode,
+                namespace = self.namespace
+            )
+        self.ADapi.log(f"{self.heater}: vacation ended, turned on again in {mode} (it was kept off on vacation).", level = 'INFO')
+
+    def _turned_on_seen(self, entity, attribute, old, new, **kwargs) -> None:
+        if self._turn_on_pending is None or new is None or new == 'off' or new in UNAVAIL:
+            return
+        self.ADapi.cancel_timer(self._turn_on_pending, silent = True)
+        self._turn_on_pending = None
+        self.ADapi.run_in(self._set_indoortemp, 5)
+
+    def _turn_on_gave_up(self, **kwargs) -> None:
+        if self._turn_on_pending is None:
+            return
+        self._turn_on_pending = None
+        self._vacation_ended = False
+        self.ADapi.log(f"{self.heater}: turned on after the vacation, but still off after {TURN_ON_WAIT_S // 60} min. "
+                       "Left off: turn it on by hand.", level = 'WARNING')
+
+    def _turn_on_waits(self) -> bool:
+        """ A run while the climate turned on at the vacation end still reports off: nothing runs yet. """
+        return self._turn_on_pending is not None and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off'
 
     def _room_reported(self, entity, attribute, old, new, **kwargs) -> None:
         source = kwargs.get('source', 'primary')
@@ -1482,6 +1593,8 @@ class Heater:
             self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
             if self._manual_run():
                 return
+            if self._turn_on_waits():
+                return
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
@@ -1490,6 +1603,8 @@ class Heater:
         self._note_entity_state()
         if self.target_mode == 'table':
             self._table_cycle()
+            return
+        if self._vacation_keep_off_run(self.ADapi.get_state(self.heater, namespace = self.namespace)):
             return
 
         in_temp = self.get_in_temp()
@@ -2116,6 +2231,8 @@ class Heater:
                 s.can_close_on_lux = False
 
     def _table_cycle(self) -> None:
+        if self._vacation_keep_off_run(self.ADapi.get_state(self.heater, namespace = self.namespace)):
+            return   # owner 2026-12-20: the screens keep working (they were skipped for the whole vacation before)
         if not self.weather.out_temp_known:
             # The table needs the outdoor temperature. Wait for the Weather app instead of using a default.
             self.ADapi.log(f"{self.heater}: waiting for the outdoor temperature from the Weather app.", level = 'DEBUG')
@@ -2148,15 +2265,6 @@ class Heater:
 
         if self.windows_is_open:
             self._apply_reduce()
-            return
-        if self.vacation_state and self.vacation_keep_off:
-            if self.off_retry_count >= 0:
-                self._note_write()
-                self.ADapi.call_service('climate/turn_off',
-                    entity_id = self.heater,
-                    namespace = self.namespace
-                )
-                self.off_retry_count -= 1
             return
         self._table_screens(room)
 
@@ -2392,6 +2500,12 @@ class Heater:
         state = self.ADapi.get_state(self.heater, namespace = self.namespace)
         if state is None or state in UNAVAIL:
             return
+        if not shadow and self._vacation_keep_off_run(state):
+            self._resume_after_off = True   # no controller run while the climate is kept off
+            return
+        if not shadow and self._resume_after_off:
+            self._resume_after_off = False
+            self.ctrl.resume(self.ADapi.datetime(aware=True), vacation = True)
         if self.hvac:
             if state not in ('heat', 'cool', 'fan_only', 'off'):
                 if not shadow:
@@ -2401,13 +2515,6 @@ class Heater:
                 self._silence()
         else:
             state = 'off' if state == 'off' else 'heat'
-        if (not shadow and self.target_mode == 'table' and self.vacation_state and self.vacation_keep_off
-                and not self.windows_is_open and self.power_state != 'reduce'):
-            if self.off_retry_count >= 0:   # as classic table mode
-                self._note_write()
-                self.ADapi.call_service('climate/turn_off', entity_id = self.heater, namespace = self.namespace)
-                self.off_retry_count -= 1
-            return
 
         setpoint = self.get_heater_temp()
         if shadow:
@@ -2822,12 +2929,16 @@ class Aircondition(Heater):
             self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
             if self._manual_run():
                 return
+            if self._turn_on_waits():
+                return
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
         if self._automation_off():
             return
         self._note_entity_state()
+        if self._vacation_keep_off_run(self.ADapi.get_state(self.heater, namespace = self.namespace)):
+            return
             # Set variables from indoor sensor and heater
         in_temp = self.get_in_temp()
         if in_temp is None:

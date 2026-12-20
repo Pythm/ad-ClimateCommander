@@ -35,6 +35,7 @@ One app controls one climate entity: a heater (floor heating, panel heater) or a
 
 ### 1.6.0
 - **Manual mode: a change by hand is kept (new, always on, no setting to turn it off).** When the setpoint or the HVAC mode (`heat`, `cool`, `fan_only`) is changed by hand, in the Home Assistant UI, in the maker's app or on the unit, ClimateCommander no longer changes it back. It keeps the change until 04:00 the next morning, or, when `daytime_savings` apply at 04:00, until they end (05:00 with a night period 23:30-05:00), and ends it earlier when a window opens, vacation starts, the house mode becomes `away` or the climate is turned off. Before, classic overwrote the change at its next run, and `controller: adaptive` started from it and steered the room back to the target within the hour. **Anything else that changes the setpoint also starts manual mode**: an automation, a script, a scene or the thermostat's own schedule. Remove those, or they stop ClimateCommander until the next morning. Optional: `manual_control` (an `input_boolean` you create) shows manual mode in Home Assistant and ends it. See [Manual mode](#manual-mode-changes-by-hand).
+- **`vacation_keep_off` (or `options: [vacation_keep_off]`) works in every mode** (before: table-mode heaters only; an indoor-mode heater or a heat pump ignored it and held `vacation_temp`). A config that has it on an indoor-mode device or a heat pump turns that climate off on the next vacation (a heat pump: no heat and no cooling) and on again at the end. There is no frost protection while it is off. With the key in table mode the screens now work on vacation (before, they were skipped for the whole vacation). See [Vacation with the climate off](#vacation-with-the-climate-off).
 - **Classic HVAC, `fan_only` to heat at target - 0.3** (0.54 F; was: at the target), the same line as `controller: adaptive`. A room that cools after an overshoot now drifts 0.3 below the target before heating starts again.
 - **Classic HVAC, setpoint after `fan_only` without a valid learned setpoint** (fewer than 10 samples, or none for the present outdoor temperature and lux): the last setpoint held in heat, after an app restart the climate's present setpoint, without the minus 1 (before: the learned setpoint minus 1 also when it was not valid). With a valid learned setpoint nothing changed. See [HVAC modes, fan and preset](#hvac-modes-fan-and-preset).
 - Classic learning waits for the first outdoor temperature; before, a setpoint could be stored under the startup default 10. A WARNING is logged when no outdoor temperature has arrived 30 minutes after startup.
@@ -198,7 +199,7 @@ climate_living_room:
 - **Two ways to find the setpoint**: keep a fixed indoor temperature from an indoor sensor (the setpoint that held the target is learned per outdoor temperature and lux), or follow a table of outdoor temperatures (floor heating, panel heaters).
 - **HVAC mode switching** between `heat`, `cool` and `fan_only`, the fan mode `Silence` in set periods, and the `boost` preset in wind.
 - **Screens / covers** close when the room is warm and it is bright, and open on low lux, rain or wind.
-- **Vacation**: a lower temperature, optionally the heater turned off (table mode).
+- **Vacation**: a lower temperature, or the climate turned off (`vacation_keep_off`, every mode).
 - **Open windows**: lower temperature (heaters) or `fan_only` (HVAC), and a notification when it gets cold or hot.
 - **Time periods**: `daytime_savings` (lower), `daytime_increasing` (higher) and `silence` (HVAC fan), optionally only depending on who is home.
 - **Manual mode**: a setpoint or HVAC mode changed by hand is kept until the next morning.
@@ -277,7 +278,7 @@ Each climate entity gets its own app: top-level `climate:` (or `heater:`) and `t
 | `type` | Use for | What the app controls |
 |---|---|---|
 | `heater` (default) | floor heating, panel heaters, anything that only heats | the setpoint (and on/off on vacation with `vacation_keep_off`) |
-| `hvac` | heat pumps, air conditioners | the setpoint, the modes `heat`, `cool` and `fan_only`, the fan mode `Silence` and the `boost` preset |
+| `hvac` | heat pumps, air conditioners | the setpoint, the modes `heat`, `cool` and `fan_only`, the fan mode `Silence` and the `boost` preset (and on/off on vacation with `vacation_keep_off`) |
 
 An unknown `type` logs a WARNING and the app uses `heater`.
 
@@ -405,7 +406,7 @@ The target is `target_indoor_temp` (classic) or the controller's effective targe
 
 **After an open window (heater, classic controller).** When the first window opens, the heater's setpoint is remembered without the power-state offset. The first run after all windows are closed (60 seconds after the close) sends it again, plus the offset of the power state at that moment, with no minus 1. Example: setpoint 24.0, open-window setpoint 16, window closed with the room at 21.6: 24.0 is sent. Later runs follow the normal rules, including the hour without a raise while the room falls. If the window ended a cold start after a vacation, the cold start's way down is sent instead. Nothing is remembered when the window was already open at app start, opened during a vacation, or when a vacation starts while it is open. HVAC, table mode and `controller: shadow` / `adaptive` are unchanged.
 
-**Vacation** (`vacation` entity `on`): the setpoint becomes `vacation_temp` (default 16 C / 61 F). When it ends, see [Cold start after vacation](#cold-start-after-vacation).
+**Vacation** (`vacation` entity `on`): the setpoint becomes `vacation_temp` (default 16 C / 61 F). With `vacation_keep_off` the climate is turned off instead, see [Vacation with the climate off](#vacation-with-the-climate-off). When it ends, see [Cold start after vacation](#cold-start-after-vacation).
 
 **Power states from ElectricalManagement**: see [ElectricalManagement](#electricalmanagement). Open windows and vacation win over the power states.
 
@@ -419,6 +420,7 @@ Indoor mode, heaters and HVAC in heat. Only when the `vacation` entity goes from
 - **The way down**: once the room is within 1 C of the target (example: 22.0 or warmer with target 23), or 8 hours after the vacation ended, the setpoint goes in one move to the setpoint held before the vacation or the learned setpoint, whichever is lower (the one that exists if only one does; without both the target + 1 C), never below the lowest heat setpoint of an HVAC and never above `max_temp`. Example: target 23, room 17, learned setpoint 24.5: 29 until the room is at 22.0, then 24.5, then the normal rules.
 - **The room is less than `cold_start_deficit` below the target**: no cold start. The setpoint becomes the one held before the vacation, at most the learned setpoint minus 1 (without learned data the target minus 1), for an HVAC not below its lowest heat setpoint (as after `fan_only`). Example: target 23, room 21.5, learned 25.5, held before the vacation 23.5: 23.5.
 - The cold start ends early when a window opens, a new vacation starts, an HVAC leaves heat (`fan_only`, cool, off; a heater that is turned off), or the app restarts (it is kept in memory only); the normal rules continue from the setpoint at that moment. Exception: a classic heater whose cold start was ended by a window goes to the cold start's way down in the first run after the window is closed.
+- With `vacation_keep_off` the climate is turned on first (a heater in `heat`, a heat pump in `fan_only`). The first run after it reports that it is on (5 seconds later) makes the cold start; a heat pump switches from `fan_only` to heat in that run when the room is 0.3 (0.54 F) or more below the target. See [Vacation with the climate off](#vacation-with-the-climate-off).
 - With `controller: shadow` the classic controller does this (it stays in control); with `controller: adaptive` the controller does the same with its own values, see [What differs from classic](#what-differs-from-classic).
 
 ### Table mode: follow the outdoor temperature
@@ -456,7 +458,7 @@ Without `target_heater_temp` and `target_heater_input`, the indoor target is use
 
 **Open windows and ElectricalManagement `reduce`**: the setpoint becomes the lowest of the save temperature and the vacation temperature (both calculated from the base setpoint), because that stops the heater drawing power fastest. It is sent only while the climate is in `heat` or `cool` and its setpoint is above the save temperature. If the climate has no setpoint, its `min_temp` is sent.
 
-**Vacation with `vacation_keep_off: true`** (or `options: [vacation_keep_off]`): the heater is turned off instead (up to 4 attempts per vacation). When the `vacation` entity turns `off` and the heater is `off`, the app turns it on in `heat` mode. This happens in table mode also without `vacation_keep_off`.
+**Vacation with `vacation_keep_off: true`** (or `options: [vacation_keep_off]`): the heater is turned off instead, and the screens keep working on vacation, see [Vacation with the climate off](#vacation-with-the-climate-off). When the `vacation` entity turns `off` and a table heater is `off`, the app turns it on in `heat` mode. This happens in table mode also without `vacation_keep_off`, and also for a heater that was turned off by hand before the vacation (as ElectricalManagement does). A heat pump in table mode that the app kept off is turned on in `fan_only` instead.
 
 Not used in table mode: learning, the step rules and `daytime_increasing`.
 
@@ -474,6 +476,36 @@ A table can use offsets or absolute temperatures per entry:
       save: 13
       vacation: 14
 ```
+
+### Vacation with the climate off
+
+`vacation_keep_off: true` (or `options: [vacation_keep_off]`) turns the climate off while the `vacation` entity is `on`. It works in every mode: heaters and heat pumps, indoor and table mode, classic and `controller: adaptive` (with `controller: shadow` the classic controller does it).
+
+```yaml
+heater_bedroom:
+  module: climateCommander
+  class: Climate
+  climate: climate.bedroom
+  indoor_sensor_temp: sensor.bedroom_temperature
+  target_indoor_temp: 21
+  options: [vacation_keep_off]
+```
+
+**On vacation:**
+- The first run after the vacation starts (5 seconds later) turns the climate off. If it is on again at a later run, it is turned off again, at most 4 times per vacation. A climate that is turned on again after that is left on, and not controlled until the vacation ends.
+- Nothing else is sent: no `vacation_temp`, and a heat pump neither heats nor cools (`max_vacation_temp` does not apply). Open windows and ElectricalManagement change nothing, and nothing is learned.
+- **No frost protection.** Use the key only for rooms without water pipes, where nothing can freeze.
+- The screens keep working with the vacation rule: they close when the room is above the target and the outdoor temperature is above `screening_temp`, and the screen's own checks (lux, cloud cover, rain, wind) say it is sunny. See [Screens and covers](#screens-and-covers).
+
+**When the vacation ends** (the `vacation` entity goes from `on` to `off`):
+- A climate the app turned off during the vacation is turned on again: a heater in `heat`, a heat pump in `fan_only` (no heat and no cooling yet).
+- The next run comes 5 seconds after the climate reports that it is on. A heater starts as after any vacation (indoor mode: the [cold start](#cold-start-after-vacation); table mode: the table setpoint). A heat pump gets the rules for `fan_only` (see [HVAC modes](#hvac-modes-fan-and-preset)):
+  - the room 0.3 (0.54 F) or more below the target: heat, in indoor mode with the cold start when the room is `cold_start_deficit` or more below. Example: target 23, room 17: heat and setpoint 29. With `controller: adaptive` this comes in the first run, without the usual 10 minutes in `fan_only`.
+  - the room more than 2 above the target, the outdoor temperature above the target - 4, by day without rain (or the room more than 3 above): cool. With `controller: adaptive` after the usual 30 minutes in `fan_only`.
+  - otherwise it stays in `fan_only` until one of those lines is reached. Example: target 23, room 22.9: `fan_only`; heat once the room is at 22.7. With `controller: adaptive` its normal `fan_only` rules apply from then on (also heat at the target after 30 minutes), see [Never cold in fan_only](#never-cold-in-fan_only).
+- Until the climate reports that it is on, the runs wait. If it still reports `off` 10 minutes after it was turned on, one WARNING is logged and it is left off.
+- A climate that was already `off` when the vacation started (turned off by hand) stays off. Exception: a table heater that is `off` is turned on, as before, see [Table mode](#table-mode-follow-the-outdoor-temperature).
+- An app restart during the vacation changes nothing: the app sees that the climate went off after the vacation started (it compares the `last_changed` times of the climate and the `vacation` entity). Home Assistant resets those times when it restarts, so after a Home Assistant restart during the vacation a climate that was turned off by hand before the vacation may be turned on at the end too. A restart after the vacation ended, before the climate reported that it is on, leaves it off: turn it on by hand.
 
 ### Periods: daytime savings, daytime increasing, silence
 
@@ -678,6 +710,7 @@ Until a hold setpoint is learned for the outdoor temperature, the end of `daytim
 HVAC, `controller: adaptive`. With the windows closed and no vacation the room never stays more than 0.3 (0.54 F) below the target without heat:
 - A unit in `fan_only` or `cool` switches to heat at the first run with the filtered room (`in_f`) at or below the target - 0.3, once it has been 10 minutes in that mode. The setpoint is the calculated one minus 0.5 (0.9 F), or the cold start when that applies. Once the average setpoint of normal heating hours is known (see [First mornings](#first-mornings-the-average-setpoint)), the start is not below that average minus 0.5, inside the controller's setpoint limits, and the integral is set to match so the setpoint is not stepped down again at the next run. Example: target 22, lowest setpoint 19, calculated setpoint 19.9 after an overshoot, average 24.3: 24.0 is sent (before: 19.5). The same start is used when the unit returns to heat with the room at or below the target, and by the watchdog. If the room goes above the target again, the setpoint steps down at once as usual.
 - Nothing else keeps it in `fan_only` then: not the sun term, not the 30-minute minimum between automatic mode changes, not the hour after a power state, not wind, not a hold. It also works on the estimated room (climate sensor minus the learned offset) when the room sensor is gone.
+- After a vacation with `vacation_keep_off` (the unit turned on in `fan_only`), the first run switches to heat at that line without the 10 minutes, with the cold start when it applies. See [Vacation with the climate off](#vacation-with-the-climate-off).
 - **Watchdog**: if the unit is still in `fan_only` / `cool` 30 minutes after the room went below that line (for example because it did not take the command), heat is sent again at every run and one WARNING is logged per incident. No notification is sent.
 - A mode command that the unit did not take (it still reports the old mode at the next run) is sent again at that run, without the 30-minute minimum. The diagnostic attribute `mode_lost` is `true` then; `floor_heat` is `band floor` or `watchdog` in the run that switched to heat.
 - Exceptions: an open window (`fan_only` is wanted), vacation, and no room value at all (no sensor and no estimate: nothing to judge; the controller then runs open loop and says so in a WARNING).
@@ -817,11 +850,13 @@ climate_living_room:
 ---
 ## HVAC modes, fan and preset
 
-An HVAC device runs as described in [When a device runs](#when-a-device-runs) and acts on the climate's current mode. It never turns an HVAC unit on from `off` (except in table mode when vacation ends, as for heaters). In a mode other than `heat`, `cool`, `fan_only` or `off` it logs a WARNING and does nothing. Without an indoor temperature it logs an INFO message and does nothing.
+An HVAC device runs as described in [When a device runs](#when-a-device-runs) and acts on the climate's current mode. It never turns an HVAC unit on from `off`, except when vacation ends: in table mode (as for heaters), and a unit the app turned off itself with `vacation_keep_off`, which is turned on in `fan_only`. In a mode other than `heat`, `cool`, `fan_only` or `off` it logs a WARNING and does nothing. Without an indoor temperature it logs an INFO message and does nothing.
 
 "Room" below is the indoor temperature after the daytime, rain and wind adjustments described above, except in `fan_only`, where the sensor value is used as it is and the line back to heat moves with the period instead. ElectricalManagement's `spend` counts as `daytime_increasing` here (the room counts as 0.3 / 0.54 F colder; one shift with an increase, none during `daytime_savings`; in table mode it also raises the table setpoint 0.3), see [ElectricalManagement](#electricalmanagement).
 
 A mode command is not sent again within 60 seconds of the same command, so a unit that shows its new mode late does not get it again at every re-run.
+
+**Vacation with `vacation_keep_off`**: the unit is off for the whole vacation, with no heat and no cooling, so the vacation rules below do not apply. At the end it is turned on in `fan_only`, and the run after that picks heat (with the cold start), cool or `fan_only` by the rules for `fan_only` below. See [Vacation with the climate off](#vacation-with-the-climate-off).
 
 **In `heat`:**
 - Windows open: switch to `fan_only`.
@@ -885,6 +920,7 @@ The rules of the run:
 | HVAC in `cool` | every run |
 | HVAC in `fan_only` | classic: every run with outdoor temperature above `screening_temp`; `controller: adaptive`: as in `heat` (room more than 0.2 above the target, no wind at or above `anemometer_speed` in the last 45 minutes, outdoor temperature above `screening_temp`) |
 | Table mode heater (needs `indoor_sensor_temp` and `target_indoor_temp`) | same as an indoor mode heater, normal operation and vacation |
+| Any device kept off on vacation (`vacation_keep_off`, every mode) | room above the target and outdoor temperature above `screening_temp` |
 
 A close attempt closes a cover only when all of these are true:
 - no rain (rain is 0) and wind below `anemometer_speed`,
@@ -1020,8 +1056,8 @@ In a one-device app these go at the top level. In the deprecated list style they
 | `spend_temp_offset` | number | no | 1 | Heaters only (indoor and table mode, also `controller: adaptive`): added in `spend` (subtracted when cooling). Not used by a heat pump (HVAC), where spend acts as `daytime_increasing`. Inherit. |
 | `vacation` | entity | no | app-level `vacation` | Own vacation `input_boolean` for this device. |
 | `vacation_temp` | number | no | indoor mode 16 C / 61 F; table mode none | Vacation setpoint. In table mode the entry's `offset` is added. Inherit. |
-| `max_vacation_temp` | number | no | 30 C / 86 F | HVAC on vacation: cool above this. Inherit. |
-| `vacation_keep_off` | bool | no | `false` | Table mode: turn the heater off on vacation. |
+| `max_vacation_temp` | number | no | 30 C / 86 F | HVAC on vacation: cool above this (not with `vacation_keep_off`: the unit is off). Inherit. |
+| `vacation_keep_off` | bool | no | `false` | Every mode: turn the climate off on vacation and on again at the end (heat pumps: no heat and no cooling; no frost protection), see [Vacation with the climate off](#vacation-with-the-climate-off). |
 | `options` | list | no | empty | Flags. `vacation_keep_off` is the same as `vacation_keep_off: true` (ElectricalManagement style). `has_fireplace` (HVAC): heat to `fan_only` at once at target + 0.6, without lowering the setpoint first, see [Heat pump cycling](#heat-pump-cycling). Unknown names are ignored. |
 | `interval_minutes` | number | no | 30 indoor, 15 table | Minutes between the periodic runs, 1 to 120. With `controller: adaptive` in indoor mode: the longest time without a run. |
 | `min_run_gap_minutes` | number | no | 5 | Runs started by a sensor report or a person: at most one per this many minutes, 1 to 30. A report inside that time gets one run at its end. See [When a device runs](#when-a-device-runs). |
@@ -1287,6 +1323,8 @@ Messages in the AppDaemon log, and what they mean:
 | INFO | `<climate>: setpoint changed by hand to <x>: followed.` | Adaptive: the setpoint changed within 2 minutes after the controller's own command (not counted as manual mode) or at the first run after manual mode; the controller continues from it. |
 | INFO | `<climate>: manual mode: ... by hand, held until <day> 04:00 (or the end of the savings then).` / `manual mode ended (<reason>).` | A change by hand is kept until then, see [Manual mode](#manual-mode-changes-by-hand). If nobody changed it, look for an automation, scene or thermostat schedule that does. |
 | INFO | `<climate>: manual_control turned on, but the climate is under its window, vacation, away or off rule now (or automate is off): no manual mode.` | `manual_control` was turned on when manual mode cannot start; it is turned off again. |
+| INFO | `<climate>: vacation ended, turned on again in <mode> (it was kept off on vacation).` | `vacation_keep_off`: the climate the app turned off is turned on (`heat` for a heater, `fan_only` for a heat pump), see [Vacation with the climate off](#vacation-with-the-climate-off). |
+| WARNING | `<climate>: turned on after the vacation, but still off after 10 min. Left off: turn it on by hand.` | The climate did not report another state than `off` after the turn-on. Turn it on by hand; the next run controls it again. |
 | WARNING | `<climate>: manual_control <entity> does not exist. Create it as a helper (input_boolean) in Home Assistant.` | Create the helper, or fix the id. Manual mode works without it. |
 | INFO | `<climate>: adaptive state from another version or unit is ignored (learned models start empty).` | The `"adaptive"` entry in the JSON was saved in another unit or format. Learning starts again. |
 | INFO | `<climate>: <keys> only work with controller 'shadow' or 'adaptive'. Ignored with the classic controller.` | Remove the keys, or set `controller`. |
@@ -1301,7 +1339,7 @@ Messages in the AppDaemon log, and what they mean:
 - The `automate` entity is `off`.
 - Manual mode keeps a change by hand (logged once when it starts, see [Manual mode](#manual-mode-changes-by-hand)).
 - A heater in indoor mode has no indoor temperature, or the climate has no `temperature` attribute.
-- A heater (table mode, and indoor mode since 1.6.0), or an HVAC unit, is `off`. The app does not turn it on (except a table heater when vacation ends).
+- A heater (table mode, and indoor mode since 1.6.0), or an HVAC unit, is `off`. The app does not turn it on (except when vacation ends: a table heater, and a climate the app turned off itself with `vacation_keep_off`).
 - A cover has been moved by hand, or has no `current_position`.
 
 ---
@@ -1315,6 +1353,7 @@ These are intended. Please do not report them as bugs.
 - Cooling setpoints are not learned (they would mix with the heating data).
 - Indoor mode: a learned setpoint is approached by at most 0.5 per run, not jumped to (or by the adjustment, if that is larger). All other setpoint moves are sent at once, see [the step rules](#indoor-mode-keep-a-fixed-indoor-temperature).
 - Indoor mode: after a vacation the start setpoint can be up to 6 C above the target (the climate's `max_temp` at most) until the room is within 1 C of the target. That is the [cold start](#cold-start-after-vacation), not a fault.
+- `vacation_keep_off`: only a climate the app turned off during the vacation is turned on at the end (in table mode any heater that is `off`). A climate turned off by hand before the vacation stays off (after a Home Assistant restart during the vacation it may be turned on too). A restart of the app after the vacation ended, before the climate reported that it is on, leaves it off. While it is off there is no frost protection, and a heat pump does not cool. See [Vacation with the climate off](#vacation-with-the-climate-off).
 - HVAC without `has_fireplace`: at target + 0.6 the setpoint is lowered first; `fan_only` only at the lowest setpoint or while the room still rises (not seen on a sensor that reports less often than about every 20 minutes, see [Sensors that report rarely](#sensors-that-report-rarely)). HVAC: nothing is learned within 2 hours of a mode change.
 - Adaptive: in heat an increase goes +0.5 per 12 minutes (+1.0 once at a period start or end); the integral does not grow while the room rises; the heat to `fan_only` rise is judged over 30 minutes of reports. A slower morning in the first week is the recovery push still learning (`learning` on the diagnostic sensor).
 - Adaptive, heat: the room is held in the band target - 0.3 to the target, so it often sits a little below the target; that is the aim, not an error. Above the target the setpoint steps down once per room report. An HVAC goes back to heat at target - 0.3 at the latest, whatever the sun term says. After a `daytime_savings` start an HVAC stays in heat for `increase_hold_hours` (the room comes down slowly instead of in `fan_only`).
