@@ -160,6 +160,9 @@ SUN_BW = 2.0                    # (angle degrees) learned sun term by sun elevat
 ANTIC_LEAD_H = 1.0              # h: anticipation and forecast lead, at most recovery_hours; heaters x SOLAR_LEAD_H heater / hvac
 ANTIC_CHECK = 0.5               # anticipation stops when the sun term after the lead is below this share of what was expected ...
 ANTIC_OFF_S = 3 * 3600          # ... for this long
+ANTIC_MIN = 0.25                # (deg, x unit_scale) owner 2026-12-20: an expected extra sun term below this (half a setpoint
+                                #    step) does not hold an increase back: a few hundredths on a cloudy morning froze the
+                                #    integral below the band for up to 2 h, and ANTIC_CHECK never cancels a tiny expectation
 FC_WEIGHT = 0.5                 # share of the forecast outdoor change (lead vs now) added to the hold / push lookup temperature
 RECOVERY_H = 2.0                # recovery_hours when not set
 # Safety, steering band and start value (owner decisions of 2026-11-24). Heating unless noted.
@@ -629,6 +632,7 @@ class IndoorController:
         self.below_line_since = None      # ... since when an HVAC in fan_only / cool has the room below the band floor ...
         self.watch_armed = True           # ... and the watchdog may log (again once the room is back in the band)
         self.quick_rep = None             # memory only: the room report the last quick step down was made on
+        self.quick_from = None            # memory only: (setpoint, target_eff) before the first quick step down of a sequence
         self.mode_lost = False            # per run: the last mode command was not taken by the unit
         self.sun_falling = False          # per run: the room falls too fast for the sun term to rise (and base_w to learn)
         self.sun_gate = None              # per run: why the sun term may not rise ('down': no sun, 'falling': the room falls,
@@ -1516,6 +1520,7 @@ class IndoorController:
         self._sun_learn(inp, now, w_ok)
         if inp.hvac_mode != 'heat' or cfg.target_mode == 'table':
             self.ep = self.below_since = self.band_since = self.tgt_prev = None
+            self.quick_from = None
         d.diag = dict(src = src, R = R, in_f = self.in_f, rate = rate, rate_wide = self._rate_wide(now),
                       excess = excess, solar = solar, out_slow = self.out_slow, out_day = self.out_day,
                       base_w = self.base_w.value(inp.out_temp, windy, raining) if inp.out_temp is not None else None,
@@ -1637,7 +1642,7 @@ class IndoorController:
         self.sp_avg_t = None
         self.sp_since = now
         self.hold_off = now
-        self.quick_rep = None
+        self.quick_rep = self.quick_from = None
         if vacation:
             self.vac_prev = True
             self.after_off = True
@@ -1702,6 +1707,7 @@ class IndoorController:
         if first or manual:
             self._bumpless(d, inp, tgt, ff, solar, rate, first = first)
             self.cold_start = None
+            self.quick_from = None
         freeze = self._freeze(inp, src, tgt)
         if freeze is None and self.t.sun_freeze > 0 and self.sun_raw >= self.t.sun_freeze * s:
             freeze = 'sun'     # holds the integral back, lowers nothing: the sun on the window, also below the target
@@ -1714,8 +1720,8 @@ class IndoorController:
         push = self._recovery(d, inp, now, dt_s, tgt, src, self.sun_raw, manual, ff, hv)
         antic, solar_exp = self._antic(inp, now, self.sun_raw)   # holds an increase back only, never lowers
         in_band = self.in_f is not None and tgt - self.in_f <= BAND_LOW * s
-        if in_band:
-            antic = 0.0    # owner: inside the band (and above) the anticipation does not act
+        if in_band or antic < ANTIC_MIN * s:
+            antic = 0.0    # owner: inside the band (and above) the anticipation does not act, nor below ANTIC_MIN
         # owner: the integral does not grow while the push acts, while the room rises (judged over 30 min or more) and
         # while an increase waits for the sun ahead; it may still unwind
         block = 'push' if push > 0 else 'rising' if self.rise is not None and self.rise >= RISE_FREEZE * s else None
@@ -1730,6 +1736,7 @@ class IndoorController:
                       solar_exp = solar_exp, antic = 0.0)
         vac = cfg.vacation_temp if cfg.vacation_temp is not None else 10.0
         if inp.windows_open or inp.vacation:
+            self.quick_from = None
             self.restore_up = True    # the way back from the override is part of it: not held to STEP_UP
             self._clear_pw()
             self.cold_start = None
@@ -1786,6 +1793,7 @@ class IndoorController:
                     return
                 self.pw_base = goal
         if active:
+            self.quick_from = None
             self._send(d, inp, now, self.pw_base + self.power_offset(inp.power_state, 'heat'), bypass = True)
             return
         if boot and not edge:
@@ -1799,6 +1807,26 @@ class IndoorController:
                 self._send(d, inp, now, start, bypass = True)
                 self.edge_used = True
                 return
+        if self.quick_from is not None and self.in_f is not None and self.in_f <= tgt and inp.setpoint is not None:
+            # owner 2026-12-20: the way back after quick steps down. Back at the target, one change towards the setpoint
+            # before the first step - STEP (minus a target drop since), only when above the setpoint and sp_ctrl; the
+            # integral is set so that sp_ctrl is that value (no step down again). Without it the setpoint stayed low until
+            # the room was BAND_LOW below the target and then climbed STEP_UP per change (live: 19.5 after a night-savings
+            # start, compressor off 3 h)
+            sp0, tgt0 = self.quick_from
+            self.quick_from = None
+            full = clamp(sp0 - STEP * s - max(0.0, tgt0 - tgt), lo, hi)
+            # owner 2026-12-20: halfway between the setpoint in force and that value (rounded down to the 0.5 grid). The
+            # whole way overshot in the model (a morning push 26.5 stepped to 24.5, back to 26.0, the room 0.3 over and
+            # stepped down again); halfway keeps the faster mornings without the cycle
+            back = math.floor(full + inp.setpoint + 1e-9) / 2
+            if back > inp.setpoint and back > round_half(sp_ctrl):
+                self.i_term = clamp(back - (tgt + ff + push + p - solar), -I_CLAMP * s, I_CLAMP * s)
+                d.diag.update(sp_ctrl = back, i = self.i_term, way_back = back)
+                d.logs.append(('INFO', "room %.1f back at the target %.1f after the quick steps down: setpoint %s -> %s."
+                               % (self.in_f, tgt, inp.setpoint, back)))
+                self._send(d, inp, now, back, bypass = True)
+                return
         if (self.in_f is not None and self.in_f > tgt + BAND_HYST * s and inp.setpoint is not None and not edge
                 and self.last_rep_t is not None and self.last_rep_t != self.quick_rep):
             # owner: above the target the setpoint comes down one step per run at once (not after MIN_CHANGE_S), at most
@@ -1809,6 +1837,8 @@ class IndoorController:
                     self.i_term = clamp(self.i_term - (sp_ctrl - down), -I_CLAMP * s, I_CLAMP * s)
                     d.diag.update(sp_ctrl = down, i = self.i_term)
                 self.quick_rep = self.last_rep_t
+                if self.quick_from is None:
+                    self.quick_from = (inp.setpoint, tgt)
                 d.diag['quick_down'] = True
                 self._send(d, inp, now, down, bypass = True)
                 return

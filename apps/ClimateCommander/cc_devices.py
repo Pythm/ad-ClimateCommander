@@ -81,7 +81,7 @@ DIAG_KEYS = ('src', 'R', 'in_f', 'rate', 'rate_wide', 'out_slow', 'out_day', 'ex
              'target_eff', 'ff', 'i', 'p', 'trim', 'room_term', 'sp_ctrl', 'increase_hold',
              'rise', 'rise_fan', 'smoothing', 'hold', 'hold_n', 'push', 'push_g', 'learning', 'sun_elev', 'sun_az', 'cond', 'solar_exp',
              'antic', 'step_cap', 'sp_avg', 'boot', 'quick_down', 'floor_heat', 'mode_lost', 'sun_gate',
-             'solar_used', 'sun_room')
+             'solar_used', 'sun_room', 'way_back')
 SUN_EXTRAPOLATE = (600, 3600)      # sun_entity: the lead position from the reading 10 to 60 min old (no location known)
 WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event when the room is this far below the target (x unit_scale)
 WINDOW_COLD_DROP = 0.5             # owner: ... and the room has fallen this much since the window opened (x unit_scale) ...
@@ -3313,7 +3313,11 @@ class Screen:
                     entity_id= self.screen,
                     namespace = self.namespace
                 )
-                self.screen_position = 100
+                if self.screen_position is not None or position is not None:
+                    self.screen_position = 100
+                # owner 2026-12-20: a cover that has not reported a position yet gets the open, but its position stays
+                # unknown, so the first number it reports is adopted (_adopt_position); until then it gets the open at
+                # every weather event that asks for one
 
     def _check_mediaplayers_off(self) -> bool:
         for mediaplayer in self.mediaplayers:

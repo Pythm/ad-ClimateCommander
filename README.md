@@ -62,6 +62,9 @@ One app controls one climate entity: a heater (floor heating, panel heater) or a
 - **Classic HVAC, heat -> `fan_only` "while the room still rises"**: the rise must also hold without the newest report, as with `controller: adaptive`. One report that jumps (a sensor in the air flow) no longer switches the unit. The rise now needs 4 reports in the last hour (a sensor that reports at least every 20 minutes).
 - **Classic HVAC, `fan_only` -> heat follows the period**: at target + 0.3 - 0.3 during `daytime_increasing` or spend, at target - 0.5 - 0.3 during `daytime_savings` (F: 0.54 / 0.9 / 0.54) (before: target - 0.3 always, so an increase let the room fall 0.6 below what it asked for).
 - **Classic HVAC, a mode command is not sent again within 60 seconds.** A unit that shows its new mode late got the same command every 5 seconds (20 seconds on vacation) until it did.
+- **`controller: adaptive`, heat: back up in one change after the quick steps down.** When the setpoint was stepped down because the room was above the target, it now goes back up in one change once the filtered room is at the target again: halfway between the low setpoint and the setpoint before the first step minus 0.5 (0.9 F) (minus any drop of the target since), rounded down to 0.5, and only when that is above the calculated setpoint. Before, it stayed low until the room was 0.3 below the target and then climbed 0.5 per change. Seen live: a night-savings start stepped a heat pump down to 19.5, the compressor stood still for 3 hours and the morning started 1.0 below the target. See [The band](#the-band-and-the-quick-step-down).
+- **`controller: adaptive`, sun anticipation only for a sun worth a setpoint step**: an expected extra sun term below 0.25 (0.45 F) no longer holds an increase back. Before, a few hundredths of a degree on a cloudy morning held the integral (`frozen`: `sun ahead`) with the room below the band for up to 2 hours.
+- **A cover that has not reported a position yet** (unavailable at startup) gets the open command when the screen should open, but its position stays unknown, so its first reported position is still taken. Before, it was marked open after that command, and if it had not moved it could not be closed or opened again until a restart. Such a cover gets the open again at each weather change that asks for one.
 - **Table mode (classic heater, HVAC, adaptive heater): a new setpoint only when the calculated value is more than 0.35 (0.63 F) away from the climate's setpoint.** A noisy room sensor near the target no longer flips the setpoint at a rounding boundary. A change of vacation, power state, `daytime_savings`, table entry, heater target, rain or wind, and the first run after an open window or `reduce`, still send at once. See [Table mode](#table-mode-follow-the-outdoor-temperature).
 
 ### 1.5.0
@@ -643,6 +646,7 @@ In heat the controller steers the room into the band from the target - 0.3 (0.54
 - Inside the band the integral does not grow. It runs down once the room is more than 0.05 (0.09 F) above the target.
 - The proportional term acts against the middle of the band, target - 0.15.
 - With the filtered room (`in_f`) more than 0.05 above the target, the setpoint goes down by one step (0.5, 1 F) at once, also within 12 minutes of the last change: at most one step per run and per new room report, never below the lowest setpoint, not in a power state and not in the run where one starts or ends. A setpoint calculated lower still goes there in one change. The diagnostic attribute `quick_down` is `true` in such a run.
+- The way back (since 1.6.0): the setpoint before the first quick step of a row is remembered (in memory only). At the first run with the filtered room at or below the target again, the setpoint goes in one change halfway between the setpoint in force and (that setpoint minus 0.5 (0.9 F), minus any drop of the target since, such as a night period that started meanwhile, within the controller's limits), rounded down to 0.5, and only when that is higher than both the setpoint in force and the calculated one. Halfway, because the whole way overshot in simulations: a room that heats slowly passes the target again and the setpoint steps down again. Example: 22.5 before the first step (taken at a night-savings start, so no later target drop), stepped down to 19.5: back to 20.5 (halfway between 19.5 and 22.0 = 20.75, rounded down). The integral is set so the next run does not step down again. The diagnostic attribute `way_back` shows the value in that run. An open window, vacation, a power state, manual mode or a mode change forgets the remembered setpoint.
 - A recovery push and the sun anticipation stop once the room is in the band.
 - The `fan_only` line (target + 0.6) and the target shifts (savings, increase, wind, rain) are unchanged.
 
@@ -697,6 +701,7 @@ Indoor mode, in heat (HVAC and heaters). Nothing here is set by hand: it is lear
 - One lead later the expectation is checked. If the sun term is below half of it and the room does not rise, the anticipation is off for 3 hours and the normal rules act.
 - Unlearned steps count with weight 0: a new install anticipates nothing.
 - Not with the room in the band: there an increase is not held back.
+- Not for an expected extra sun term below 0.25 (0.45 F, half a setpoint step), since 1.6.0.
 
 #### First mornings: the average setpoint
 
@@ -750,6 +755,7 @@ HVAC, `controller: adaptive`. With the windows closed and no vacation the room n
 | `cond` | Weather class now: `clear`, `cloudy`, `rain`, `snow` or none |
 | `solar_exp`, `antic` | Learned sun term expected one lead ahead, and how much of an increase waits for it now |
 | `sun_gate` | Why the sun term may not rise now: `down` (sun below the horizon, or dark), `falling` (the room falls fast) or `window` (it would rise, but the window sensor has not shown a higher reading). None: it may |
+| `way_back` | The setpoint sent in a run that went back up after quick steps down, see [The band](#the-band-and-the-quick-step-down) |
 | `sp_avg`, `boot` | Average setpoint of normal heating hours, and the start value sent from it at a savings end (only in that run), see [First mornings](#first-mornings-the-average-setpoint) |
 | `quick_down` | `true` in a run that stepped down because the room is above the target |
 | `floor_heat`, `mode_lost` | HVAC: `band floor` / `watchdog` in a run that switched to heat because the room was 0.3 below the target, and `true` when the last mode command was not taken, see [Never cold in fan_only](#never-cold-in-fan_only) |
@@ -906,7 +912,7 @@ If a unit still cycles after these changes, look at its learned setpoints for th
 ---
 ## Screens and covers
 
-Each device can control a list of covers under `screening`. The covers need a `current_position` attribute (100 = open). A cover that is unavailable when the app starts is picked up at its first reported position, as if the app had started then. A cover that never reports a `current_position` is not closed.
+Each device can control a list of covers under `screening`. The covers need a `current_position` attribute (100 = open). A cover that is unavailable when the app starts is picked up at its first reported position, as if the app had started then. Until then it gets the open command when the screen should open (rain, wind, low lux), at every weather change that asks for it, and is not marked open. A cover that never reports a `current_position` is not closed.
 
 **Closing.** A device tries to close its screens in its own run when the room is warm, and also **between runs**: every time the room sensor in use reports a new value (see [Room trigger](#room-trigger)).
 
