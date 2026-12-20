@@ -15,6 +15,7 @@ One app controls one climate entity: a heater (floor heating, panel heater) or a
 - [Quick start](#quick-start)
 - [One app per device](#one-app-per-device)
 - [How the setpoint is found](#how-the-setpoint-is-found)
+- [Manual mode (changes by hand)](#manual-mode-changes-by-hand)
 - [Adaptive controller (optional)](#adaptive-controller-optional)
 - [HVAC modes, fan and preset](#hvac-modes-fan-and-preset)
 - [Screens and covers](#screens-and-covers)
@@ -32,7 +33,8 @@ One app controls one climate entity: a heater (floor heating, panel heater) or a
 ---
 ## 🚨 Breaking Changes
 
-### 1.5.1
+### 1.6.0
+- **Manual mode: a change by hand is kept (new, always on, no setting to turn it off).** When the setpoint or the HVAC mode (`heat`, `cool`, `fan_only`) is changed by hand, in the Home Assistant UI, in the maker's app or on the unit, ClimateCommander no longer changes it back. It keeps the change until 04:00 the next morning, or, when `daytime_savings` apply at 04:00, until they end (05:00 with a night period 23:30-05:00), and ends it earlier when a window opens, vacation starts, the house mode becomes `away` or the climate is turned off. Before, classic overwrote the change at its next run, and `controller: adaptive` started from it and steered the room back to the target within the hour. **Anything else that changes the setpoint also starts manual mode**: an automation, a script, a scene or the thermostat's own schedule. Remove those, or they stop ClimateCommander until the next morning. Optional: `manual_control` (an `input_boolean` you create) shows manual mode in Home Assistant and ends it. See [Manual mode](#manual-mode-changes-by-hand).
 - **Classic HVAC, `fan_only` to heat at target - 0.3** (0.54 F; was: at the target), the same line as `controller: adaptive`. A room that cools after an overshoot now drifts 0.3 below the target before heating starts again.
 - **Classic HVAC, setpoint after `fan_only` without a valid learned setpoint** (fewer than 10 samples, or none for the present outdoor temperature and lux): the last setpoint held in heat, after an app restart the climate's present setpoint, without the minus 1 (before: the learned setpoint minus 1 also when it was not valid). With a valid learned setpoint nothing changed. See [HVAC modes, fan and preset](#hvac-modes-fan-and-preset).
 - Classic learning waits for the first outdoor temperature; before, a setpoint could be stored under the startup default 10. A WARNING is logged when no outdoor temperature has arrived 30 minutes after startup.
@@ -199,6 +201,7 @@ climate_living_room:
 - **Vacation**: a lower temperature, optionally the heater turned off (table mode).
 - **Open windows**: lower temperature (heaters) or `fan_only` (HVAC), and a notification when it gets cold or hot.
 - **Time periods**: `daytime_savings` (lower), `daytime_increasing` (higher) and `silence` (HVAC fan), optionally only depending on who is home.
+- **Manual mode**: a setpoint or HVAC mode changed by hand is kept until the next morning.
 - **Rain and wind** raise the heating a little.
 - **Electricity price control** with [ElectricalManagement](https://github.com/Pythm/ad-ElectricalManagement): save when electricity is expensive, spend before it gets expensive or on solar overproduction, reduce when the house is over its kWh goal.
 
@@ -350,7 +353,7 @@ The time of a report is the latest of the entity's `last_reported`, `last_update
 
 **The room trend on such a sensor.** A trend needs 3 reports inside its window. For an HVAC that window is about 52 minutes (60 in classic), so `rate` stays 0.0 on a sensor that reports less often than about every 25 minutes. A real sensor with a 55 minute heartbeat read 0.0 in about 99% of the runs. Two rules depend on it:
 
-- **"The room still rises 0.2 C (0.36 F) per hour"** (heat to `fan_only`, HVAC without `has_fireplace`). Classic uses its 60 minute trend, and since 1.5.1 the lower of the trend with and without the newest report (so it needs 4 reports, a sensor that reports at least every 20 minutes). On such a sensor the rise is not seen: the setpoint is lowered instead, and `fan_only` comes only at the lowest setpoint. Adaptive (from 1.5.0) uses `rise_fan` instead of `rate`: the reports of the last 30 minutes, or 3 report gaps when they are longer (at most 1 hour), at least 4 reports, the lower of the slope with and without the newest report. A sensor that reports less often than every 20 minutes does not show the rise either.
+- **"The room still rises 0.2 C (0.36 F) per hour"** (heat to `fan_only`, HVAC without `has_fireplace`). Classic uses its 60 minute trend, and since 1.6.0 the lower of the trend with and without the newest report (so it needs 4 reports, a sensor that reports at least every 20 minutes). On such a sensor the rise is not seen: the setpoint is lowered instead, and `fan_only` comes only at the lowest setpoint. Adaptive (from 1.5.0) uses `rise_fan` instead of `rate`: the reports of the last 30 minutes, or 3 report gaps when they are longer (at most 1 hour), at least 4 reports, the lower of the slope with and without the newest report. A sensor that reports less often than every 20 minutes does not show the rise either.
 - **The predictive trend** (the proportional term acts on the room plus `rate` times a short lead time). Only heaters use it. Their window is about 115 minutes, so for a heater `rate` stays 0.0 on a sensor that reports less often than about every 55 minutes.
 
 For such a room with an extra heat source (fireplace, stove, strong sun through glass), use `options: [has_fireplace]` on an HVAC: it then switches to `fan_only` at target + 0.6 without needing the trend. The option does nothing on a heater.
@@ -406,7 +409,7 @@ The target is `target_indoor_temp` (classic) or the controller's effective targe
 
 **Power states from ElectricalManagement**: see [ElectricalManagement](#electricalmanagement). Open windows and vacation win over the power states.
 
-**A heater whose climate is `off`** is left alone (since 1.5.1, as in table mode): nothing is sent and nothing is learned, and a cold start after a vacation ends. When it is turned on again, the next run continues from the setpoint it holds.
+**A heater whose climate is `off`** is left alone (since 1.6.0, as in table mode): nothing is sent and nothing is learned, and a cold start after a vacation ends. When it is turned on again, the next run continues from the setpoint it holds.
 
 #### Cold start after vacation
 
@@ -494,7 +497,7 @@ When a `daytime_savings` period starts while the increase applies, the savings r
 
 An HVAC that is in `fan_only` when the increase stops applying gets no hold: it is not heating, and a hold would only keep it from `fan_only` later for no reason. Heaters, and an HVAC in heat or cool at that moment, get the hold.
 
-**After `spend` (heat pump, indoor and table mode, since 1.5.1).** Spend works as an increase there, so it gets the same hold when it stops applying: a new power state, the state expiring (the hold counts from the expiry), or `daytime_savings` starting (from their start). The same rules for `fan_only` at that moment and the early end with adaptive apply. It is kept in memory only: a restart inside it loses it.
+**After `spend` (heat pump, indoor and table mode, since 1.6.0).** Spend works as an increase there, so it gets the same hold when it stops applying: a new power state, the state expiring (the hold counts from the expiry), or `daytime_savings` starting (from their start). The same rules for `fan_only` at that moment and the early end with adaptive apply. It is kept in memory only: a restart inside it loses it.
 
 While the hold lasts, the setpoint comes down by the normal rules (classic: the step rules with the room above the target; adaptive: the integral and the quick step down), only the switch to `fan_only` waits.
 
@@ -528,6 +531,46 @@ An entry in `daytime_savings` or `daytime_increasing` can name a house mode (a w
 - The house mode is learned from `MODE_CHANGE` events. `mode_app` (optional, the name of the ModeManagement app) also gives it after a restart; without it the mode is unknown until the next mode change, and an unknown mode matches nothing. A `mode_app` name that does not exist logs one WARNING.
 - Nothing is needed from Lightwand or ModeManagement unless an entry has a `mode`: without it no listener is created and nothing changes. Do not put `mode_translation` or the ModeManagement app under `dependencies:` unless they exist (a name that does not exist stops apps from starting); `mode_app` is read when needed and needs no dependency.
 - A `daytime_increasing` period that ends with its mode (no `stop`) holds from the mode change, see [After an increase](#after-an-increase-increase_hold_hours).
+
+---
+## Manual mode (changes by hand)
+
+Change the setpoint or the HVAC mode by hand and ClimateCommander keeps your change: it sends nothing more to the climate until the next morning. This is always on.
+
+**What counts as a change by hand**
+- A new setpoint, or an HVAC switched between `heat`, `cool` and `fan_only`, that stays for 30 seconds.
+- ClimateCommander cannot tell your hand from other senders. The maker's app, a button on the unit, an automation, a script, a scene or the thermostat's own schedule count too.
+- A change within 2 minutes after ClimateCommander itself changed the climate is taken as the climate's answer to that command and does not count. (`controller: adaptive` still continues from such a setpoint, as before.)
+- Not counted: turning the climate `off` or on again, and any change while a window is open, on vacation, while the house mode is `away` or while `automate` is `off`.
+
+**While manual mode is on**
+- Your setpoint and mode stay. ClimateCommander sends no setpoint and no HVAC mode, and learns nothing (classic learned setpoints, the adaptive hold and average setpoint).
+- When a `daytime_savings` period with a `mode` (for example `night` or `away`) starts, the setpoint goes down once: by the savings step (0.5 C / 0.9 F) in indoor mode, to the table's savings setpoint in table mode. It is never raised. A change made while such a period applies is kept as it is.
+- ElectricalManagement `reduce` (the house over its kWh goal) lowers the setpoint as usual (indoor mode: `save_temp_offset`, table mode: the lowest of the save and vacation temperature), and it goes back to your setpoint when `reduce` ends. `save` and `spend` are ignored.
+- In heat the setpoint never goes below `vacation_temp`: a lower setpoint by hand is raised to it (frost protection).
+- Screens and the `Silence` fan mode work as usual.
+- Change it again by hand and the new value is kept, with a new end time.
+
+**Manual mode ends**
+- At 04:00. When `daytime_savings` apply at 04:00 (by their times, `mode` and `presence`, as always), it ends when they stop applying, so the normal heating after the night savings starts as usual. Example: a night period 23:30-05:00 with `mode: night` ends it at 05:00, or earlier when the house mode leaves `night`. A period that does not apply at 04:00 (an `away` period while the house is in `night`) plays no part.
+- When a window opens (the open-window rule takes over; after the windows are closed the device runs normally), vacation starts, the house mode becomes `away`, the climate is turned off, or `manual_control` is turned off. People leaving (the `presence` of a period) do not end it. The house mode comes from `MODE_CHANGE` events (Lightwand / ModeManagement) or `mode_app`; without them only the other ends apply.
+- When AppDaemon or the app restarts: back to normal control.
+
+After it ends, the device runs as after a restart: classic from the setpoint it finds, `controller: adaptive` from that setpoint at its normal pace (in heat at most +0.5 per 12 minutes).
+
+**A climate turned off by hand** is left alone, also with no frost protection, until it is turned on again. Turned on again it is under normal control (not manual mode). Only turn climates off in rooms where frost does no harm (no water pipes), for example an empty cabin room.
+
+**`manual_control` (optional)**: an `input_boolean` you create in Home Assistant (Settings, Devices & services, Helpers, Toggle). An entity that AppDaemon creates itself cannot be switched in the Home Assistant UI, so create it there. ClimateCommander turns it on when manual mode starts and off when it ends. Turn it off to end manual mode at once; turn it on to keep the present setpoint and mode as manual mode (refused, and turned off again, with a window open, on vacation, in `away` or with the climate off). It is turned off at startup. Put it on the dashboard next to the climate:
+
+```yaml
+climate_living_room:
+  module: climateCommander
+  class: Climate
+  climate: climate.living_room
+  manual_control: input_boolean.living_room_manual
+```
+
+Log lines (INFO): `<climate>: manual mode: setpoint <value> by hand, held until <day> 04:00 (or the end of the savings then).` (or `mode <mode>`, or `manual_control turned on`), `<climate>: manual mode: night savings, setpoint <a> lowered to <b>.`, and `<climate>: manual mode ended (<reason>).` with the reason `end of the night`, `window open`, `vacation`, `house mode away`, `turned off` or `manual_control turned off`.
 
 ---
 ## Adaptive controller (optional)
@@ -585,7 +628,7 @@ On top, unchanged from classic: open windows (heater: `vacation_temp`, HVAC: `fa
 
 **Without a room sensor** (unavailable, or not reported within `room_sensor_stale_minutes`, default an hour, and no usable backup): the room is estimated as the climate's own sensor minus the learned offset (or `internal_offset_table`). The integral is frozen, nothing is learned and an HVAC does not change mode on an estimate. Without any offset the controller runs open loop on the feed-forward. One WARNING when this starts, one INFO when the room sensor is back. Classic does nothing in indoor mode in that case.
 
-**Table-mode heaters** keep the table: base from `temperatures`, +1 for rain or wind, then the sun term and "room above target" together lower it by at most 3, and save / spend / vacation / `min_temp` as classic. Differences: the room is the room sensor or the estimate above (classic: the room sensor only); **without either, the "room above target" part is left out**, as in classic since 1.5.1 (classic no longer uses the thermostat's `current_temperature`, often the floor, as the room). A small trim (at most ±2) moves the table value towards `target_indoor_temp` while a real room sensor reports. None of the learning below applies to table mode.
+**Table-mode heaters** keep the table: base from `temperatures`, +1 for rain or wind, then the sun term and "room above target" together lower it by at most 3, and save / spend / vacation / `min_temp` as classic. Differences: the room is the room sensor or the estimate above (classic: the room sensor only); **without either, the "room above target" part is left out**, as in classic since 1.6.0 (classic no longer uses the thermostat's `current_temperature`, often the floor, as the room). A small trim (at most ±2) moves the table value towards `target_indoor_temp` while a real room sensor reports. None of the learning below applies to table mode.
 
 ### Learned hold, recovery and sun
 
@@ -750,7 +793,7 @@ climate_living_room:
 - The trend uses the real room reading and the real time between reports. The daytime and wind / rain shifts move the target, not the reading.
 - The window sensor counts relative to its learned level, not to `target + window_offset`, and it is not added up run after run.
 - Increases in heat at most +0.5 per change (+1.0 at a period start or end); the integral does not grow while the room rises; a learned hold, recovery push and sun anticipation (see [Learned hold, recovery and sun](#learned-hold-recovery-and-sun)).
-- In heat the band target - 0.3 to the target with a quick step down above it ([The band](#the-band-and-the-quick-step-down)), the start value from the average setpoint ([First mornings](#first-mornings-the-average-setpoint)), heat at target - 0.3 at the latest for an HVAC ([Never cold in fan_only](#never-cold-in-fan_only)), and the hold after a savings start ([After an increase](#after-an-increase-increase_hold_hours)). Classic: `fan_only` back to heat at target - 0.3 too (since 1.5.1), no hold after a savings start.
+- In heat the band target - 0.3 to the target with a quick step down above it ([The band](#the-band-and-the-quick-step-down)), the start value from the average setpoint ([First mornings](#first-mornings-the-average-setpoint)), heat at target - 0.3 at the latest for an HVAC ([Never cold in fan_only](#never-cold-in-fan_only)), and the hold after a savings start ([After an increase](#after-an-increase-increase_hold_hours)). Classic: `fan_only` back to heat at target - 0.3 too (since 1.6.0), no hold after a savings start.
 - HVAC modes: heat to `fan_only` when the room is 0.6 above the effective target (`spend` moves it as an increase) and the setpoint is at its lowest (`max_setpoint_drop` below the target) or the room still rises 0.2 C (0.36 F) per hour. That rise is judged over the reports of the last 30 minutes (up to 1 hour for a sensor with longer gaps), at least 4 of them, and must also hold without the newest one (`rise_fan`); with too few reports it does not count. With `options: [has_fireplace]` at 0.6 above alone. `fan_only` to heat at or below the effective target, not while the sun term is large, starting half a degree below the calculated setpoint, but once the average setpoint of normal heating hours is known not below that average minus 0.5 (0.9 F) (see [Never cold in fan_only](#never-cold-in-fan_only)). The 0.6 hysteresis now holds during daytime periods too. At least 30 minutes in a mode before an automatic switch (window and vacation switch at once). No heat to `fan_only` within 45 minutes of wind, in the `increase_hold_hours` after `daytime_increasing` or `spend` (ends early with a large sun term or a room 1 C above the line, see [After an increase](#after-an-increase-increase_hold_hours); classic has no early end) or in the hour after `save` / `reduce` ended. Cooling uses the classic thresholds.
 - The comfort guard during power states. With the defaults (`cold_start_deficit` 2, `comfort_guard` 1.5) a cold start after a vacation (below) is far enough below the target for the guard, so `save` / `reduce` do not lower it.
 - **Cold start after vacation** (indoor mode): when the vacation ends with the filtered room at least `cold_start_deficit` below the effective target, the setpoint is the effective target plus the difference (at most 6 C / 10.8 F above, at most `max_temp`), sent at once and held with the integral frozen; once the room is within 1 C (1.8 F) of the effective target, or after 8 hours, one move to the controller's own calculated setpoint, with the integral set so that it stays there. Ends early on a window, a new vacation, `fan_only` / cool, or a setpoint changed by hand; not kept over a restart. In `shadow` the controller only proposes it (virtual setpoint, diagnostic sensor); classic does its own cold start on the climate.
@@ -914,7 +957,7 @@ Outdoor values are kept per ClimateCommander app. Until the first outdoor temper
 
 - A new state is applied at once. The run it starts only puts the offset on or takes it off (classic indoor mode): the room adjustment of the step rules comes in the other runs, so a state that switches often does not add the room difference again each time. On a heat pump a change into or out of `spend` is a full run instead: spend is a target shift there and lasts an hour or two.
 - In indoor mode the setpoint is held at its value from before the state plus the offset, so the regulation does not work against the saving. If you change the setpoint by hand during a state, that becomes the new value to hold. Nothing is learned during a state. When the state ends, regulation continues from the held setpoint.
-- **Heat pumps (HVAC), `spend`** (since 1.5.1, classic and adaptive, indoor and table mode): no `spend_temp_offset`. Spend works as `daytime_increasing`: the room is held 0.3 C / 0.54 F warmer (table mode: the table setpoint 0.3 higher), cooling 0.3 cooler, and the line for heat -> `fan_only` rises with it, so the unit keeps heating in the cheap hours. Spend together with an increase is one shift, and `daytime_savings` win over both. The run at the start and at the end of spend is a full run, so the shift acts at once. When spend stops (a new state, the state expiring, or `daytime_savings` starting), the hold after an increase follows: no heat -> `fan_only` for `increase_hold_hours` from that moment (with adaptive it ends early as after an increase), and the setpoint comes down by the normal rules (table mode: the table value at once). A unit in `fan_only` at that moment gets no hold; the hold is kept in memory only (lost at an app restart). `controller: adaptive` does not run a heat pump in table mode (it stays classic).
+- **Heat pumps (HVAC), `spend`** (since 1.6.0, classic and adaptive, indoor and table mode): no `spend_temp_offset`. Spend works as `daytime_increasing`: the room is held 0.3 C / 0.54 F warmer (table mode: the table setpoint 0.3 higher), cooling 0.3 cooler, and the line for heat -> `fan_only` rises with it, so the unit keeps heating in the cheap hours. Spend together with an increase is one shift, and `daytime_savings` win over both. The run at the start and at the end of spend is a full run, so the shift acts at once. When spend stops (a new state, the state expiring, or `daytime_savings` starting), the hold after an increase follows: no heat -> `fan_only` for `increase_hold_hours` from that moment (with adaptive it ends early as after an increase), and the setpoint comes down by the normal rules (table mode: the table value at once). A unit in `fan_only` at that moment gets no hold; the hold is kept in memory only (lost at an app restart). `controller: adaptive` does not run a heat pump in table mode (it stays classic).
 - In indoor mode, vacation and open windows win over the states.
 - A state is valid for the time ElectricalManagement gives with it (45 minutes by default). Without a new call in that time the device returns to `normal` by itself and logs an INFO message.
 - The keys of an ElectricalManagement `climate:` entry work here too: `heater` (same as `climate`), `window_temp` (same as `window_sensor_temp`), `recipient` (same as `notify_receiver`) and `options: [vacation_keep_off]` (same as `vacation_keep_off: true`), and the table keys (`temperatures`, `target_heater_temp`, `save_temp`, ...). The energy keys (`consumptionSensor`, `pricedrop`, `max_continuous_hours`, ...) stay in ElectricalManagement.
@@ -997,6 +1040,7 @@ In a one-device app these go at the top level. In the deprecated list style they
 | `daytime_increasing` | list | no | empty | Indoor mode: periods with a higher temperature. |
 | `silence` | list | no | empty | HVAC: periods with fan mode `Silence`. |
 | `automate` | entity | no | none | `input_boolean`. While it is `off` the device does nothing. |
+| `manual_control` | entity | no | none | `input_boolean` you create in Home Assistant. On while [manual mode](#manual-mode-changes-by-hand) keeps a change by hand; turn it off to end manual mode, on to start it. |
 | `screening` | list | no | empty | Covers, see [Screening keys](#screening-keys). |
 | `screening_temp` | number | no | 8 C / 47 F | Screens close only when the outdoor temperature is above this (not used in HVAC `cool`). Inherit. |
 | `cloud_cover` | number | no | 90 | Screens close only while the cloud cover (percent, from the Weather app) is below this. Inherit. |
@@ -1238,7 +1282,10 @@ Messages in the AppDaemon log, and what they mean:
 | WARNING | `<climate>: period time '<time>' not understood. The period starts and stops at the next run.` | The timer for a `daytime_savings` / `daytime_increasing` time could not be set. Check the time in the YAML. The period still works, but acts at the next run instead of 5 seconds after its time. |
 | INFO | `<climate>: room sensor back (primary).` | The estimate or open loop has ended. |
 | INFO | `<climate>: comfort guard: room <x>, target <y>, '<state>' offset dropped until the state changes.` | Adaptive: the room got `comfort_guard` too cold (save / reduce) or too warm (spend). Raise `comfort_guard` if this happens too often. |
-| INFO | `<climate>: setpoint changed by hand to <x>: followed.` | Adaptive: someone (or another app) changed the setpoint; the controller continues from it. |
+| INFO | `<climate>: setpoint changed by hand to <x>: followed.` | Adaptive: the setpoint changed within 2 minutes after the controller's own command (not counted as manual mode) or at the first run after manual mode; the controller continues from it. |
+| INFO | `<climate>: manual mode: ... by hand, held until <day> 04:00 (or the end of the savings then).` / `manual mode ended (<reason>).` | A change by hand is kept until then, see [Manual mode](#manual-mode-changes-by-hand). If nobody changed it, look for an automation, scene or thermostat schedule that does. |
+| INFO | `<climate>: manual_control turned on, but the climate is under its window, vacation, away or off rule now (or automate is off): no manual mode.` | `manual_control` was turned on when manual mode cannot start; it is turned off again. |
+| WARNING | `<climate>: manual_control <entity> does not exist. Create it as a helper (input_boolean) in Home Assistant.` | Create the helper, or fix the id. Manual mode works without it. |
 | INFO | `<climate>: adaptive state from another version or unit is ignored (learned models start empty).` | The `"adaptive"` entry in the JSON was saved in another unit or format. Learning starts again. |
 | INFO | `<climate>: <keys> only work with controller 'shadow' or 'adaptive'. Ignored with the classic controller.` | Remove the keys, or set `controller`. |
 | INFO | `<climate>: controller '<c>' is for indoor mode on HVAC ... the classic controller is used.` | An HVAC in table mode keeps the classic controller. |
@@ -1250,6 +1297,7 @@ Messages in the AppDaemon log, and what they mean:
 
 **Nothing happens, and nothing is logged:**
 - The `automate` entity is `off`.
+- Manual mode keeps a change by hand (logged once when it starts, see [Manual mode](#manual-mode-changes-by-hand)).
 - A heater in indoor mode has no indoor temperature, or the climate has no `temperature` attribute.
 - A table heater, or an HVAC unit, is `off`. The app does not turn it on (except a table heater when vacation ends).
 - A cover has been moved by hand, or has no `current_position`.
@@ -1259,6 +1307,7 @@ Messages in the AppDaemon log, and what they mean:
 
 These are intended. Please do not report them as bugs.
 
+- Manual mode is always on: any change of the setpoint or HVAC mode that ClimateCommander did not send (also by an automation or a thermostat schedule) is kept until the next morning. A climate turned off by hand gets no frost protection.
 - Indoor mode: small drops are rounded to -0.5 after 30 minutes, small rises wait 30 minutes (deliberate asymmetry).
 - Indoor mode: the extra -1 when the setpoint has been 4 or more below the target for 4 hours.
 - Cooling setpoints are not learned (they would mix with the heating data).

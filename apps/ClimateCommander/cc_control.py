@@ -61,7 +61,7 @@ COLD_START_MAX = 6.0            # (deg) owner: ... at target_eff + the deficit, 
 COLD_BACK_WITHIN = 1.0          # (deg) owner: ... until the room is this close to target_eff ...
 COLD_START_MAX_H = 8            # owner: ... or this many hours (safety); then one move to sp_ctrl, the integral set to it
 POWER_END_HOLD_S = 3600         # no automatic heat -> fan_only this long after a power state (save / reduce) ended. On a
-                                #    heat pump spend is a target shift since 1.5.1, with the hold after an increase instead
+                                #    heat pump spend is a target shift since 1.6.0, with the hold after an increase instead
 DB_ABOVE = 0.1                  # (deg) deadband (cooling, table trim): integrate when the room is above target_eff by more than
 DB_BELOW = 0.25                 # (deg) ... this or below it by more than this. Heating uses the band, BAND_LOW / BAND_HYST
 I_CLAMP = 6.0                   # (deg) integral bound (floor thermostats read 5+ above the room)
@@ -1614,6 +1614,20 @@ class IndoorController:
             setattr(self, attr, clamp(ref - (tgt + ff + p - solar), -I_CLAMP * self.s, I_CLAMP * self.s))
             self.last_commanded = inp.setpoint
         self.started = True
+
+    def resume(self, now):
+        """ After the device's manual mode (owner 2026-12-20: a setpoint or mode changed by hand is held, update() is not
+            called meanwhile). The next run starts as after a restart (_bumpless with first: the integral holds the
+            climate's setpoint, or starts at 0 with the room far from target, so the output stage brings the setpoint up
+            at its normal pace; _pi does not integrate over the gap since the last run). No recovery episode, band or
+            average-setpoint time spans the time in manual mode, and the setpoint counts as new, so the hold learning
+            cannot take the hand setpoint. """
+        self.started = False
+        self.ep = self.below_since = self.band_since = self.band_tgt = None
+        self.sp_avg_t = None
+        self.sp_since = now
+        self.hold_off = now
+        self.quick_rep = None
 
     def _manual(self, d, inp, mode = 'heat'):
         """ A setpoint that is not the last one sent was changed by hand (or by another app): follow it. Not while

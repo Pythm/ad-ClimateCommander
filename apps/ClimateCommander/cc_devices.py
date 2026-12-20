@@ -31,6 +31,10 @@
     window temperature sensor, at most once per min_run_gap_minutes; a report inside that gap gets one run at its end. The
     interval is then the longest time without a run. The backup sensor and the climate's own sensor never start a run.
 
+    Manual mode (owner 2026-12-20, always on): a setpoint or HVAC mode changed by hand (anything the device did not send)
+    is held until MANUAL_END_CLOCK or the end of the daytime_savings that apply then; the runs meanwhile only apply
+    the night lowering, `reduce` and the vacation_temp floor (_manual_run).
+
     @Pythm / https://github.com/Pythm
 """
 
@@ -87,6 +91,11 @@ MODE_REPEAT = datetime.timedelta(seconds = 60)       # owner 2026-12-18: classic
 TABLE_ROOM_MAX_AGE = datetime.timedelta(hours = 4)   # owner 2026-12-18: classic table mode uses an old room value (no usable
                                                      # backup) until it is this old (or room_sensor_stale_minutes, if longer)
 FORECAST_MAX = 72                  # forecast entries kept from one WEATHER_CHANGE event
+MANUAL_SETTLE_S = 30               # owner 2026-12-20, manual mode: a setpoint or hvac mode counts when it stayed this long ...
+MANUAL_ECHO_S = 120                # ... and changed more than this after the device last wrote the climate (else it is the
+                                   #    climate showing, or answering, what the device sent)
+MANUAL_END_CLOCK = 4               # (hour) manual mode ends here, or when the daytime_savings that apply then stop applying
+MANUAL_MODES = ('heat', 'cool', 'fan_only')   # HVAC: a change between these by hand starts manual mode (off does not)
 
 
 def round_half(value: float) -> float:
@@ -338,6 +347,33 @@ class Heater:
                 namespace = self.namespace
             )
 
+            # Manual mode (owner 2026-12-20): a setpoint or HVAC mode changed by hand is held until the next morning
+        self.manual_control = cfg.get('manual_control')   # optional input_boolean, created by the user in Home Assistant
+        self._manual = None                # dict while manual mode holds a change by hand (memory only: a restart ends it)
+        self._manual_timer = None
+        self._manual_house_mode = None     # the house mode of the last MODE_CHANGE event (away ends manual mode)
+        self._write_at = None              # when this device last wrote the climate (setpoint, mode, off)
+        self._manual_translations = self._translations if self._translations is not None else load_translations()
+        self.ADapi.listen_state(self._climate_settled, self.heater,
+            duration = MANUAL_SETTLE_S,
+            namespace = self.namespace
+        )
+        self.ADapi.listen_state(self._climate_settled, self.heater,
+            attribute = 'temperature',
+            duration = MANUAL_SETTLE_S,
+            namespace = self.namespace
+        )
+        self.ADapi.listen_event(self._manual_mode_event, self._manual_translations.MODE_CHANGE,
+            namespace = self.namespace
+        )
+        if self.manual_control:
+            if not self.ADapi.entity_exists(self.manual_control, namespace = self.namespace):
+                self.ADapi.log(f"{self.heater}: manual_control {self.manual_control} does not exist. Create it as a helper "
+                               "(input_boolean) in Home Assistant.", level = 'WARNING')
+            self.ADapi.listen_state(self._manual_switch, self.manual_control,
+                namespace = self.namespace
+            )
+            self._set_manual_switch('off')   # no manual mode over a restart
         if not self.hvac:
             self._setup_controller(cfg)   # Aircondition does it at the end of its own __init__
             self._setup_run_triggers()
@@ -449,6 +485,7 @@ class Heater:
             and self.ADapi.get_state(self.heater, namespace = self.namespace) == 'off'
         ):
             # Same as ElectricalManagement: a heater kept off on vacation is turned on again.
+            self._note_write()
             self.ADapi.call_service('climate/set_hvac_mode',
                 entity_id = self.heater,
                 hvac_mode = 'heat',
@@ -1143,7 +1180,7 @@ class Heater:
 
     def _window_notifications(self, in_temp, target = None) -> None:
         """ Once per window event: 'Window open' when a window has been open WINDOW_NOTIFY_AFTER, the room is below the
-            target - 0.3 and has fallen WINDOW_COLD_DROP since the opening (x unit_scale; owner; before 1.5.1 it came as
+            target - 0.3 and has fallen WINDOW_COLD_DROP since the opening (x unit_scale; owner; before 1.6.0 it came as
             soon as the room was below the line, so a room already there got it at once), 'getting hot' after all closed. target: the effective target of the controller;
             None: target_indoor_temp, 0.5 lower during daytime_savings. """
         if in_temp is None or self.notify_app is None:
@@ -1191,6 +1228,237 @@ class Heater:
         return round(self._window_open_room - in_temp, 3) >= WINDOW_COLD_DROP * self.unit_scale
 
     # ------------------------------------------------------------------ #
+    # Manual mode (owner 2026-12-20)
+    # ------------------------------------------------------------------ #
+
+    def _note_write(self) -> None:
+        """ Every command that changes the climate's setpoint or mode: the change that follows is not one by hand. """
+        self._write_at = self.ADapi.datetime(aware=True)
+
+    def _climate_settled(self, entity, attribute, old, new, **kwargs) -> None:
+        """ The climate's mode (attribute 'state') or setpoint stayed MANUAL_SETTLE_S at a new value. Changed more than
+            MANUAL_ECHO_S after this device last wrote the climate, it was changed by hand (or by another app or the maker's
+            app: they cannot be told apart) and manual mode holds it. Not counted: a change from or to `off` (a climate
+            turned off by hand is left alone; turned on again it is under normal control), a setpoint that appears or
+            goes with a mode change, a value the device sent itself, and changes while a window is open, on vacation, with
+            the house in away mode or with `automate` off. Turning the climate off ends manual mode. """
+        changed_at = self.ADapi.datetime(aware=True) - datetime.timedelta(seconds = MANUAL_SETTLE_S)
+        if self._write_at is not None and (changed_at - self._write_at).total_seconds() < MANUAL_ECHO_S:
+            return
+        state = self.ADapi.get_state(self.heater, namespace = self.namespace)
+        if attribute == 'state':
+            if new == 'off':
+                if self._manual is not None:
+                    self._manual_end('turned off')
+                return
+            if not self.hvac or old not in MANUAL_MODES or new not in MANUAL_MODES or old == new:
+                return
+            what = f"mode {new}"
+        else:
+            value, before = to_float(new), to_float(old)
+            if value is None or before is None or value == before or state is None or state == 'off' or state in UNAVAIL:
+                return
+            if self._last_commanded is not None and value == self._last_commanded:
+                return
+            what = f"setpoint {value}"
+        if self._automation_off() or self.windows_is_open or self.vacation_state or self._house_away():
+            return
+        self._manual_start(what)
+
+    def _house_away(self) -> bool:
+        """ The house is in the away mode (ModeManagement's current_mode with mode_app, else the last MODE_CHANGE). """
+        mode = self._house_mode() if self.mode_app_name else None
+        if mode is None:
+            mode = self._manual_house_mode
+        return mode_matches(mode, ['away'], self._manual_translations)
+
+    def _manual_mode_event(self, event_name, data, **kwargs) -> None:
+        """ MODE_CHANGE: the away mode ends manual mode at once (owner: away = nobody home). """
+        mode = track(data.get('mode') if isinstance(data, dict) else None, self._manual_translations)
+        if not mode:
+            return
+        self._manual_house_mode = mode
+        if self._manual is not None and mode_matches(mode, ['away'], self._manual_translations):
+            self._manual_end('house mode away')
+            self._period_boundary()
+
+    def _manual_switch(self, entity, attribute, old, new, **kwargs) -> None:
+        """ manual_control turned by the user: off ends manual mode, on starts it with the climate's present setpoint and
+            mode. The device's own writes find the state they set and do nothing. """
+        if new == 'off' and self._manual is not None:
+            self._manual_end('manual_control turned off')
+            self._period_boundary()
+        elif new == 'on' and self._manual is None:
+            state = self.ADapi.get_state(self.heater, namespace = self.namespace)
+            if (self._automation_off() or self.windows_is_open or self.vacation_state or self._house_away()
+                    or state is None or state == 'off' or state in UNAVAIL):
+                self.ADapi.log(f"{self.heater}: manual_control turned on, but the climate is under its window, vacation, "
+                               "away or off rule now (or automate is off): no manual mode.", level = 'INFO')
+                self._set_manual_switch('off')
+                return
+            self._manual_start('manual_control turned on')
+
+    def _set_manual_switch(self, value:str) -> None:
+        if not self.manual_control or self.ADapi.get_state(self.manual_control, namespace = self.namespace) in (value, None):
+            return
+        self.ADapi.call_service(f"input_boolean/turn_{value}",
+            entity_id = self.manual_control,
+            namespace = self.namespace
+        )
+
+    def _manual_start(self, what:str) -> None:
+        """ Holds the climate's setpoint and mode as they are now until _manual_until(). A new change by hand while it
+            holds starts it again from that change. The night lowering is already done when the change comes during a
+            daytime_savings period with a `mode` (the hand value wins then). """
+        now = self.ADapi.datetime()
+        first = self._manual is None
+        self._manual = {
+            'setpoint': self.get_heater_temp(),
+            'until': self._manual_until(now),
+            'night_done': self._mode_savings_now(),
+        }
+        self.heater_temp_last_changed = self.ADapi.datetime(aware=True)   # classic learns nothing of the hand setpoint
+        self._clear_power_offset()
+        if self._manual_timer is not None:
+            self.ADapi.cancel_timer(self._manual_timer, silent = True)
+            self._manual_timer = None
+        self._manual_wait()
+        self.ADapi.log(f"{self.heater}: manual mode: {what} by hand, held until "
+                       f"{self._manual['until'].strftime('%a %H:%M')} (or the end of the savings then).", level = 'INFO')
+        if first:
+            self._set_manual_switch('on')
+        self._manual_apply(self.ADapi.get_state(self.heater, namespace = self.namespace))
+
+    def _manual_end(self, reason:str) -> None:
+        """ Back to normal control from the next run. The adaptive controller starts again from the climate's setpoint
+            without integrating the time in manual mode (IndoorController.resume). """
+        if self._manual is None:
+            return
+        self._manual = None
+        if self._manual_timer is not None:
+            self.ADapi.cancel_timer(self._manual_timer, silent = True)
+            self._manual_timer = None
+        self.heater_temp_last_changed = self.ADapi.datetime(aware=True)
+        self._table_sig = None
+        if self.ctrl is not None:
+            self.ctrl.resume(self.ADapi.datetime(aware=True))
+        self.ADapi.log(f"{self.heater}: manual mode ended ({reason}).", level = 'INFO')
+        self._set_manual_switch('off')
+
+    def _manual_until(self, now):
+        """ The next MANUAL_END_CLOCK (local, 04:00). Manual mode ends then, or, when daytime_savings apply at that moment
+            (by their times, mode and presence, as DaytimeSaving), at the first run after they stop applying, so the
+            normal start after the night savings comes as usual (_manual_run). """
+        end = now.replace(hour = MANUAL_END_CLOCK, minute = 0, second = 0, microsecond = 0)
+        if end <= now:
+            end += datetime.timedelta(days = 1)
+        return end
+
+    def _manual_wait(self, **kwargs) -> None:
+        """ Waits for the end of manual mode against the local wall clock (steps of at most PERIOD_WAIT_STEP, as the
+            period times, so 04:00 stays 04:00 on the days daylight saving time changes), then a run ends it. """
+        self._manual_timer = None
+        if self._manual is None:
+            return
+        left = (self._manual['until'] - self.ADapi.datetime()).total_seconds()
+        if left > 0:
+            self._manual_timer = self.ADapi.run_in(self._manual_wait, min(math.ceil(left), PERIOD_WAIT_STEP))
+            return
+        self._period_boundary()
+
+    def _mode_savings_now(self) -> bool:
+        """ A daytime_savings period with a `mode` (night, away) applies now by its mode, clock times and presence. """
+        for period in self.daytime_savings:
+            if not period.get('mode'):
+                continue
+            applied = self._mode_period(period)
+            if applied is None:
+                continue
+            if 'start' in applied and 'stop' in applied:
+                if not self.ADapi.now_is_between(applied['start'], applied['stop']):
+                    continue
+            elif not applied.get('_always'):
+                continue
+            if 'presence' in applied and self._anyone_home(applied['presence']):
+                continue
+            return True
+        return False
+
+    def _manual_run(self) -> bool:
+        """ Every run while manual mode holds: True when the run is manual mode's (nothing else runs, nothing is
+            learned). A window open, vacation, the climate off, the house in away mode or the end time end it, and the
+            run goes on as a normal one. """
+        if self._manual is None:
+            return False
+        if self._automation_off():
+            return True
+        state = self.ADapi.get_state(self.heater, namespace = self.namespace)
+        reason = None
+        if self.windows_is_open:
+            reason = 'window open'
+        elif self.vacation_state:
+            reason = 'vacation'
+        elif state == 'off':
+            reason = 'turned off'
+        elif self._house_away():
+            reason = 'house mode away'
+        elif self.ADapi.datetime() >= self._manual['until'] and not self.DaytimeSaving():
+            reason = 'end of the night'
+        if reason is not None:
+            self._manual_end(reason)
+            return False
+        if state is None or state in UNAVAIL:
+            return True
+        self._manual_apply(state)
+        return True
+
+    def _manual_apply(self, state) -> None:
+        """ What manual mode still does: lowers the hand setpoint once when a daytime_savings period with a `mode` starts
+            (never raises it), applies the ElectricalManagement `reduce` state and goes back to the hand setpoint after it,
+            and keeps the setpoint at vacation_temp or above in heat (frost). Screens and the HVAC silence fan mode as
+            usual. No hvac mode is sent. """
+        m = self._manual
+        if m is None or state is None or state == 'off' or state in UNAVAIL:
+            return
+        heating = state == 'heat' or not self.hvac
+        if not m['night_done'] and self._mode_savings_now():
+            m['night_done'] = True
+            lower = self._manual_night_setpoint(m['setpoint']) if heating else None
+            if lower is not None and round_half(lower) < m['setpoint']:
+                self.ADapi.log(f"{self.heater}: manual mode: night savings, setpoint {m['setpoint']} lowered to "
+                               f"{round_half(lower)}.", level = 'INFO')
+                m['setpoint'] = round_half(lower)
+        if self.hvac:
+            self._silence()
+        self._controller_screens(self._room_now()[0], state)
+        hold = m['setpoint']
+        if hold is None or (self.hvac and state not in ('heat', 'cool')):
+            return
+        want = hold
+        if self.power_state == 'reduce':
+            if self.target_mode == 'table' and heating:
+                want = min(hold, self._reduce_temperatures()[1])
+            else:
+                want = hold + self._power_offset('cool' if state == 'cool' else 'heat')
+        if heating and self.vacation_temp is not None:
+            want = max(want, self.vacation_temp)   # owner: never below vacation_temp by hand (frost)
+        want = round_half(want)
+        if self.get_heater_temp() != want:
+            self._send_temperature(want)
+
+    def _manual_night_setpoint(self, hold):
+        """ The setpoint manual mode goes down to when night (or away) savings start: the hand setpoint minus the
+            savings shift in indoor mode, the table's savings setpoint in table mode. None when unknown. """
+        if hold is None:
+            return None
+        if self.target_mode == 'table':
+            if not self.weather.out_temp_known:
+                return None
+            room = self._room_now()[0]
+            return min(hold, self._table_setpoint(room, vacation = False, room = room))
+        return hold - self._shift(SHIFT_DAY)
+
+    # ------------------------------------------------------------------ #
     # Main cycle
     # ------------------------------------------------------------------ #
 
@@ -1212,6 +1480,8 @@ class Heater:
         if 'classic_only' not in kwargs:
             self._mark_run()
             self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
+            if self._manual_run():
+                return
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
@@ -1482,6 +1752,7 @@ class Heater:
         return not self._cold_start
 
     def _send_temperature(self, temperature:float) -> None:
+        self._note_write()
         self.ADapi.call_service('climate/set_temperature',
             entity_id = self.heater,
             temperature = temperature,
@@ -1880,6 +2151,7 @@ class Heater:
             return
         if self.vacation_state and self.vacation_keep_off:
             if self.off_retry_count >= 0:
+                self._note_write()
                 self.ADapi.call_service('climate/turn_off',
                     entity_id = self.heater,
                     namespace = self.namespace
@@ -2132,6 +2404,7 @@ class Heater:
         if (not shadow and self.target_mode == 'table' and self.vacation_state and self.vacation_keep_off
                 and not self.windows_is_open and self.power_state != 'reduce'):
             if self.off_retry_count >= 0:   # as classic table mode
+                self._note_write()
                 self.ADapi.call_service('climate/turn_off', entity_id = self.heater, namespace = self.namespace)
                 self.off_retry_count -= 1
             return
@@ -2321,6 +2594,7 @@ class Aircondition(Heater):
             and now - self._mode_sent_at < MODE_REPEAT
         ):
             return False
+        self._note_write()
         self.ADapi.call_service('climate/set_hvac_mode',
             entity_id = self.heater,
             hvac_mode = mode,
@@ -2350,7 +2624,8 @@ class Aircondition(Heater):
 
     def _send_temperature(self, temperature:float) -> None:
         super()._send_temperature(temperature)
-        self._note_heat_setpoint(temperature)
+        if self._manual is None:   # a setpoint manual mode sends is not the start value after fan_only
+            self._note_heat_setpoint(temperature)
 
     def _note_heat_setpoint(self, temperature:float) -> None:
         """ Remembers the setpoint sent in heat (indoor mode; not on vacation, not with a window open, not during a cold
@@ -2545,6 +2820,8 @@ class Aircondition(Heater):
         if 'classic_only' not in kwargs:
             self._mark_run()
             self._power_run = bool(kwargs.get('power_run'))   # shadow: the classic run inside keeps it
+            if self._manual_run():
+                return
         if self.ctrl is not None and 'classic_only' not in kwargs:
             self._controller_cycle()
             return
