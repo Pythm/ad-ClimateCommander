@@ -239,21 +239,22 @@ class Climate(ad.ADBase):
         self._warn_mixed_units(raw_devices, unit)
 
             # Persistent storage for learned setpoints and fan mode
-        if cfg.json_path is not None:
-            path = cfg.json_path + str(self.name) + '.json'
-            self.store = JsonStore(self.ADapi, path)
-            changed = False
-            for kind, raw in raw_devices:
-                entity = raw.get('climate') or raw.get('heater')
-                if entity and not self.store.has_device(entity):
-                    if single:
-                        self._migrate_device_data(entity)
-                    self.store.device(entity)
-                    changed = True
-            if changed:
-                self.store.save()
-            self._remove_moved_data(cfg.json_path,
-                [raw.get('climate') or raw.get('heater') for kind, raw in raw_devices])
+        json_path = cfg.json_path
+        if json_path is None:
+            json_path = self._default_json_path()
+        self.store = JsonStore(self.ADapi, json_path + str(self.name) + '.json')
+        changed = False
+        for kind, raw in raw_devices:
+            entity = raw.get('climate') or raw.get('heater')
+            if entity and not self.store.has_device(entity):
+                if single:
+                    self._migrate_device_data(entity)
+                self.store.device(entity)
+                changed = True
+        if changed:
+            self.store.save()
+        self._remove_moved_data(json_path,
+            [raw.get('climate') or raw.get('heater') for kind, raw in raw_devices])
 
         for kind, raw in raw_devices:
             cfg = self._device_cfg(raw, kind, vacation_state)
@@ -276,6 +277,16 @@ class Climate(ad.ADBase):
     # ------------------------------------------------------------------ #
     # Setup helpers
     # ------------------------------------------------------------------ #
+
+    def _default_json_path(self) -> str:
+        """ Without `json_path`: persistent/Climate/ in AppDaemon's own config folder, wherever that is (Docker, Home
+            Assistant add-on, pip). Created when missing. """
+        path = os.path.join(str(self.AD.config_dir), 'persistent', 'Climate', '')
+        try:
+            os.makedirs(path, exist_ok = True)
+        except OSError as e:
+            self.ADapi.log(f"Could not create {path}: {e}. Set 'json_path' to a folder the app can write to.", level = 'WARNING')
+        return path
 
     def _find_unit(self, raw_devices) -> str | None:
         unit = self.cc_model.unit_of_measurement

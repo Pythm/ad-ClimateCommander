@@ -21,7 +21,7 @@ climate_living_room:            # app name, used by ElectricalManagement's clima
   class: Climate
   climate: climate.x            # required
   type: hvac                    # heater (default) | hvac
-  json_path: /conf/persistent/Climate/   # optional, learned setpoints (folder, end with /)
+  json_path: /conf/persistent/Climate/   # optional, folder, end with /. Default: persistent/Climate/ in AppDaemon's config folder
   indoor_sensor_temp: sensor.x  # required in indoor mode
   target_indoor_temp: 22.7      # or target_indoor_input: input_number.x
 ```
@@ -75,7 +75,7 @@ Per device, default `classic` (the step rules and learned setpoints in the READM
 
 When to suggest what:
 - A new user or an existing working setup: leave `classic` (nothing to do). Mention `shadow` only if they report mild-weather offsets, sun overshoot, a window sensor that triggers too often, or a room sensor that drops out.
-- Before `adaptive`: ALWAYS `shadow` for 1 to 2 weeks with `json_path` set, then `adaptive` after the user has looked at the DEBUG line (`log_level: DEBUG` on the app) or the diagnostic sensor. Heaters (floor heating, panels): shadow first in every case; the heater constants are only tuned in a simulation with guessed physics.
+- Before `adaptive`: ALWAYS `shadow` for 1 to 2 weeks, then `adaptive` after the user has looked at the DEBUG line (`log_level: DEBUG` on the app) or the diagnostic sensor. Heaters (floor heating, panels): shadow first in every case; the heater constants are only tuned in a simulation with guessed physics.
 - `target_table`, `window_offset_table`, `internal_offset_table` are optional. Never invent their values; suggest them only when the user gives the numbers (for example read from the diagnostic sensor after weeks of shadow). `internal_offset_table` is the remedy for a heater with no room sensor at all.
 - `diagnostic_sensor` is an entity the app creates with `set_state`; it is not in the HA index. Ask the user which id they want (suggest `sensor.<room>_controller`) and check it does not clash with an existing entity. It disappears when HA restarts and comes back at the next run. Its attribute `rate_wide` is the room trend over a window that follows the sensor's report gaps (3 x the median of the last 9 gaps, at least the normal window, at most 4 h; None with too few reports). It is read-only, for the user to judge the trend. `rise` is the same trend over reports spanning at least 30 min (it freezes the integral), `rise_fan` the HVAC fan_only trend of the last 30 min.
 - `recovery_hours`: ASK how fast the room should be back at the target after the savings end (or a target raise). Default 2; leave it out unless the user wants faster or slower. Faster means a higher push early in the morning.
@@ -83,7 +83,7 @@ When to suggest what:
 - `sun_anticipation`: default `true` and only acts on what was learned. Mention it only when the user asks why an increase waited in the morning sun; `false` turns it off. `sun_entity` only when AppDaemon's configuration has no latitude / longitude (the app logs one INFO line then); never set it otherwise.
 - The forecast needs ad-Weather 0.3.0 with its `forecast_hours` key; without it the current weather condition is used. Never required. The forecast only anticipates: it delays or shrinks an increase, it never lowers the setpoint below the learned hold or the setpoint in force.
 - Reading the diagnostic sensor: its STATE is the setpoint the controller holds (on the 0.5 grid, what is sent); `sp_ctrl` is the unrounded controller value. Do not report `sp_ctrl` as "the proposed setpoint".
-- Choosing a device for a shadow / adaptive trial: it needs its own room sensor (not the thermostat's built-in air sensor) and a target the user chose (`target_indoor_temp` / `target_indoor_input`; without one the default 22.7 C applies and the controller steers a target nobody picked). Set `json_path`, a `diagnostic_sensor`, and the stale keys from the report cadence (below) at the same time.
+- Choosing a device for a shadow / adaptive trial: it needs its own room sensor (not the thermostat's built-in air sensor) and a target the user chose (`target_indoor_temp` / `target_indoor_input`; without one the default 22.7 C applies and the controller steers a target nobody picked). Set a `diagnostic_sensor` and the stale keys from the report cadence (below) at the same time.
 
 ## Which entities fit each key
 
@@ -164,7 +164,7 @@ Under 20 reports, no history, or a gap you cannot explain: ask the user how the 
   - Sun and room (owner decision 2026-12-10, every controller with a room sensor: adaptive, classic indoor, table): the sun (window) part lowers the setpoint only with the room close to, at or above the target: share 0 at target - 0.3 (x unit), 1 at target, linear between; while the room falls (trend over >= 30 min below 0) not more than at the last run; unknown trend = falling below target, not falling at/above; no room sensor = all of it as before. Below the target the adaptive sun term may still hold increases back (anticipation, sun_freeze, fan_only -> heat between target - 0.3 and target), never lower; the band floor still forces heat. Diagnostics `solar_used`, `sun_room`. Reason: the sun helps a room below target up; turning down then left rooms cold. The hold learns only without sun on the house (sun down, or a cloudy / rain / snow class, plus an hour after bright lux).
   - Start value (owner decision 2026-11-24): the time-weighted average setpoint of normal heating hours (`sp_avg`, heat, windows closed 1 h, no savings / increase / power state / cold start / vacation, known after 3 h, forgets with 24 h, stored). At a savings end with no hold learned at that outdoor value and the room below the band: setpoint = sp_avg + 0.5 in one change (not capped, within limits, never below the setpoint in force; `boot`). Without sp_avg as before.
   - "Window open" notification (every controller, owner decision 2026-11-24): once per opening when a window has been open 15 min, the room is below target - 0.3 (adaptive: target_eff of the last run; classic: target, -0.5 in savings) AND the room has fallen 0.5 since the opening (owner 1.6.0: a room already below the line must not get it at once), also checked on room reports and by a timer at 15 min; re-armed when all windows closed. No outdoor / `getting_cold` condition any more (the old one needed the room below 18 C and was never met). "Window closed" (getting hot) keeps `getting_cold`.
-  - "Room sensor silent" notification (every controller, owner decision 2026-12-23): one message and one WARNING per dropout when `indoor_sensor_temp` has been unavailable or silent for max(6 h, `room_sensor_stale_minutes`); when it reports again the notification is cleared (`clear_notification` with the tag `room_sensor_<climate>`, Companion app receivers only) and re-armed; "told" is kept in the JSON, so without `json_path` a restart neither clears it nor prevents a repeat. A custom `notify_app` must accept `data`. Sent at any hour: quiet hours belong in the notification app. An INFO line marks each change to the backup sensor and back.
+  - "Room sensor silent" notification (every controller, owner decision 2026-12-23): one message and one WARNING per dropout when `indoor_sensor_temp` has been unavailable or silent for max(6 h, `room_sensor_stale_minutes`); when it reports again the notification is cleared (`clear_notification` with the tag `room_sensor_<climate>`, Companion app receivers only) and re-armed; "told" is kept in the JSON, so this also works over a restart. A custom `notify_app` must accept `data`. Sent at any hour: quiet hours belong in the notification app. An INFO line marks each change to the backup sensor and back.
   - The vacation temperature is the setpoint floor in indoor mode; the climate's `min_temp`/`max_temp` are limits.
   - Shadow never commands; its log lines are prefixed `[shadow]`.
 
@@ -191,7 +191,7 @@ ElectricalManagement's `climate:` entries are deprecated (they still work with a
 4. No `indoor_sensor_temp`: add `unit_of_measurement: C` (or `F`), otherwise the app stops at startup with "Could not find unit of measurement".
 5. Notifications: the ClimateCommander app needs its own `notify_app` / `notify_receiver`; copy ElectricalManagement's values to keep the same messages.
 6. In ElectricalManagement, replace the `climate:` entry with a `climate_commander:` entry: `app: <the new app name>` plus the energy keys (`power`, `consumptionSensor`, `kWhconsumptionSensor`, `max_continuous_hours`, `on_for_minimum`, `pricedrop`, `priceincrease`, `low_price_max_continuous_hours`). No `dependencies:` either way.
-7. Table-mode heaters need no `json_path` (nothing is learned). Read the log of both apps for WARNING / ERROR after the reload.
+7. No `json_path` needed (the default folder is used; table-mode heaters learn nothing). Read the log of both apps for WARNING / ERROR after the reload.
 
 ## Check an existing config (old or faulty keys)
 
@@ -222,6 +222,6 @@ Logs show the app name. Wrong values: `Invalid configuration for <app>, app not 
 ## Rules for the assistant
 
 - One app per climate entity in new configs; when moving a device from an old list app, remove it from the list in the same edit (the new app copies its learned data from the old JSON file on first start, and removes it from the old file once the old app is gone from the configuration; an old file left empty is deleted).
-- `json_path` is a folder ending with `/`.
+- `json_path` is a folder ending with `/`. Leave it out unless the user wants another place: since 1.6.0 the default is `persistent/Climate/` in AppDaemon's config folder, created by the app. A user who never had the key gets learning in classic indoor mode after the upgrade (owner decision 2026-12-23): mention it when upgrading. Moving from the default to an own path, or back: move `<app name>.json` along, or learning starts again.
 - Many apps: suggest `total_threads` (for example 10) in `appdaemon.yaml` above 20-30 apps.
 - Do not add `dependencies:` naming an app that does not exist.

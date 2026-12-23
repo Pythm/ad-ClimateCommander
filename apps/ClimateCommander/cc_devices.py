@@ -246,7 +246,7 @@ class Heater:
         self._in_source:str = 'primary'    # the sensor get_in_temp used last
         self._room_ok_at = now             # when the indoor sensor last had a value (_check_room_sensor)
         self._room_source = 'primary'      # the sensor in use, as last logged
-            # the message about this dropout was sent; in the JSON (with json_path) so a restart can still clear it
+            # the message about this dropout was sent; in the JSON so a restart can still clear it
         self._room_silent_told:bool = self.store is not None and bool(self.store.device(self.heater).get('room_silent_told'))
         self._room_screen_last = None      # when the room trigger last tried to close the screens (ROOM_SCREEN_EVERY)
         for source, entity in (('primary', self.indoor_sensor_temp), ('backup', self.backup_indoor_sensor_temp)):
@@ -2416,10 +2416,6 @@ class Heater:
         self._diag_last_write = None       # when and what the diagnostic sensor last got
         self._diag_last = None
         self._lux_seen = False             # lux stays 0 without any lux source: use day / night until one reports
-        if self.store is None:
-            self.ADapi.log(f"{self.heater}: controller '{controller}' without json_path: the learned window and climate "
-                           "sensor offsets start empty after every restart.", level = 'INFO')
-            return
         for level, text in self.ctrl.restore(self.store.device(self.heater).get('adaptive')):
             self.ADapi.log(f"{self.heater}: {text}", level = level)
 
