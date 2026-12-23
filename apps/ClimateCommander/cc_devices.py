@@ -246,7 +246,8 @@ class Heater:
         self._in_source:str = 'primary'    # the sensor get_in_temp used last
         self._room_ok_at = now             # when the indoor sensor last had a value (_check_room_sensor)
         self._room_source = 'primary'      # the sensor in use, as last logged
-        self._room_silent_told:bool = False   # the message about this dropout was sent (memory only)
+            # the message about this dropout was sent; in the JSON (with json_path) so a restart can still clear it
+        self._room_silent_told:bool = self.store is not None and bool(self.store.device(self.heater).get('room_silent_told'))
         self._room_screen_last = None      # when the room trigger last tried to close the screens (ROOM_SCREEN_EVERY)
         for source, entity in (('primary', self.indoor_sensor_temp), ('backup', self.backup_indoor_sensor_temp)):
             if entity:
@@ -1334,12 +1335,13 @@ class Heater:
 
     def _check_room_sensor(self) -> None:
         """ Every run: logs a change between the indoor sensor and its backup, and tells once per dropout (WARNING and a
-            notification) when the indoor sensor has been unavailable or silent for ROOM_SILENT_NOTIFY. Re-armed when
-            it reports again. """
+            notification) when the indoor sensor has been unavailable or silent for ROOM_SILENT_NOTIFY. When it reports
+            again the notification is cleared from the phones and the next dropout can tell again. """
         if self.indoor_sensor_temp is None:
             return
         now = self.ADapi.datetime(aware=True)
-        if to_float(self.ADapi.get_state(self.indoor_sensor_temp, namespace = self.namespace)) is not None:
+        has_value = to_float(self.ADapi.get_state(self.indoor_sensor_temp, namespace = self.namespace)) is not None
+        if has_value:
             self._room_ok_at = now - self._sensor_age(self.indoor_sensor_temp)
         silent = now - self._room_ok_at
 
@@ -1354,11 +1356,20 @@ class Heater:
             self.ADapi.log(f"{self.heater}: {text}", level = 'INFO')
 
         if silent < max(ROOM_SILENT_NOTIFY, self.room_stale):
-            self._room_silent_told = False
+            if self._room_silent_told and has_value:   # no value: the app just restarted, the sensor is not back
+                self._set_room_silent_told(False)
+                if self.notify_app is not None:
+                    self.notify_app.send_notification(
+                        message = 'clear_notification',
+                        message_title = "Room sensor silent",
+                        message_recipient = self.recipients,
+                        also_if_not_home = True,       # also who left after getting it
+                        data = {'tag': f"room_sensor_{self.heater}"}
+                    )
             return
         if self._room_silent_told or self._automation_off():
             return
-        self._room_silent_told = True
+        self._set_room_silent_told(True)
         hours = int(silent.total_seconds() // 3600)
         use = f" The backup sensor {self.backup_indoor_sensor_temp} is used." if source == 'backup' else ""
         self.ADapi.log(f"{self.heater}: {self.indoor_sensor_temp} has not reported for {hours} hours. Check its battery "
@@ -1368,8 +1379,20 @@ class Heater:
                 message = f"The room sensor {self.indoor_sensor_temp} for {self.friendly_name()} has not reported for {hours} hours.{use}",
                 message_title = "Room sensor silent",
                 message_recipient = self.recipients,
-                also_if_not_home = False
+                also_if_not_home = False,
+                data = {'tag': f"room_sensor_{self.heater}"}
             )
+
+    def _set_room_silent_told(self, told:bool) -> None:
+        self._room_silent_told = told
+        if self.store is None:
+            return
+        device = self.store.device(self.heater)
+        if told:
+            device['room_silent_told'] = True
+        else:
+            device.pop('room_silent_told', None)
+        self.store.save()
 
     def _window_cold_due(self, in_temp:float) -> bool:
         """ 'Window open' timing: open at least WINDOW_NOTIFY_AFTER and the room WINDOW_COLD_DROP below its value at the
@@ -3383,10 +3406,16 @@ class Notify_Mobiles:
         message:str = kwargs['message']
         message_title:str = kwargs.get('message_title', 'Home Assistant')
         message_recipient:list = kwargs.get('message_recipient') or []
+        data = kwargs.get('data')
 
         for re in message_recipient:
+            # The tag and 'clear_notification' are for the Companion app: other notify services would show the text
+            companion = str(re).startswith('mobile_app_')
+            if message == 'clear_notification' and not companion:
+                continue
             self.ADapi.call_service(f'notify/{re}',
                 title = message_title,
                 message = message,
-                namespace = self.namespace
+                namespace = self.namespace,
+                **({'data': data} if data and companion else {})
             )
