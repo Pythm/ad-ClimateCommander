@@ -90,6 +90,8 @@ HEAT_RETURN_BELOW = 0.3            # owner: classic HVAC fan_only -> heat when t
 MODE_REPEAT = datetime.timedelta(seconds = 60)       # owner 2026-12-18: classic sends the same hvac mode again only after this
 TABLE_ROOM_MAX_AGE = datetime.timedelta(hours = 4)   # owner 2026-12-18: classic table mode uses an old room value (no usable
                                                      # backup) until it is this old (or room_sensor_stale_minutes, if longer)
+ROOM_SILENT_NOTIFY = datetime.timedelta(hours = 6)   # owner 2026-12-23: one message when indoor_sensor_temp has not reported for
+                                                     # this long (or room_sensor_stale_minutes, if longer)
 FORECAST_MAX = 72                  # forecast entries kept from one WEATHER_CHANGE event
 MANUAL_SETTLE_S = 30               # owner 2026-12-20, manual mode: a setpoint or hvac mode counts when it stayed this long ...
 MANUAL_ECHO_S = 120                # ... and changed more than this after the device last wrote the climate (else it is the
@@ -242,6 +244,9 @@ class Heater:
         self._room_hist:dict = {'primary': [], 'backup': []}   # (report time, value) of distinct reports per sensor
         self._sun_used = None              # the window correction that lowered the setpoint at the last run (memory only)
         self._in_source:str = 'primary'    # the sensor get_in_temp used last
+        self._room_ok_at = now             # when the indoor sensor last had a value (_check_room_sensor)
+        self._room_source = 'primary'      # the sensor in use, as last logged
+        self._room_silent_told:bool = False   # the message about this dropout was sent (memory only)
         self._room_screen_last = None      # when the room trigger last tried to close the screens (ROOM_SCREEN_EVERY)
         for source, entity in (('primary', self.indoor_sensor_temp), ('backup', self.backup_indoor_sensor_temp)):
             if entity:
@@ -751,6 +756,7 @@ class Heater:
             self._run_timer = None
         self._increasing_now()
         self._spend_now()
+        self._check_room_sensor()
 
     def _window_temp_reported(self, entity, attribute, old, new, **kwargs) -> None:
         """ window_sensor_temp: a run when the value moved window_trigger_delta since the run that last used it. """
@@ -1325,6 +1331,45 @@ class Heater:
                 also_if_not_home = False
             )
             self.notify_hot_armed = False
+
+    def _check_room_sensor(self) -> None:
+        """ Every run: logs a change between the indoor sensor and its backup, and tells once per dropout (WARNING and a
+            notification) when the indoor sensor has been unavailable or silent for ROOM_SILENT_NOTIFY. Re-armed when
+            it reports again. """
+        if self.indoor_sensor_temp is None:
+            return
+        now = self.ADapi.datetime(aware=True)
+        if to_float(self.ADapi.get_state(self.indoor_sensor_temp, namespace = self.namespace)) is not None:
+            self._room_ok_at = now - self._sensor_age(self.indoor_sensor_temp)
+        silent = now - self._room_ok_at
+
+        source = self._screen_room()[1]    # None (the estimate): logged by the controller
+        if source is not None and source != self._room_source:
+            self._room_source = source
+            if source == 'backup':
+                text = (f"no report from {self.indoor_sensor_temp} for {int(silent.total_seconds() // 60)} min. "
+                        f"Using the backup {self.backup_indoor_sensor_temp}.")
+            else:
+                text = f"{self.indoor_sensor_temp} is in use again."
+            self.ADapi.log(f"{self.heater}: {text}", level = 'INFO')
+
+        if silent < max(ROOM_SILENT_NOTIFY, self.room_stale):
+            self._room_silent_told = False
+            return
+        if self._room_silent_told or self._automation_off():
+            return
+        self._room_silent_told = True
+        hours = int(silent.total_seconds() // 3600)
+        use = f" The backup sensor {self.backup_indoor_sensor_temp} is used." if source == 'backup' else ""
+        self.ADapi.log(f"{self.heater}: {self.indoor_sensor_temp} has not reported for {hours} hours. Check its battery "
+                       f"or connection.{use}", level = 'WARNING')
+        if self.notify_app is not None:
+            self.notify_app.send_notification(
+                message = f"The room sensor {self.indoor_sensor_temp} for {self.friendly_name()} has not reported for {hours} hours.{use}",
+                message_title = "Room sensor silent",
+                message_recipient = self.recipients,
+                also_if_not_home = False
+            )
 
     def _window_cold_due(self, in_temp:float) -> bool:
         """ 'Window open' timing: open at least WINDOW_NOTIFY_AFTER and the room WINDOW_COLD_DROP below its value at the
