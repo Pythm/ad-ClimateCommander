@@ -86,6 +86,8 @@ SUN_EXTRAPOLATE = (600, 3600)      # sun_entity: the lead position from the read
 WINDOW_COLD_BELOW = 0.3            # owner: 'Window open' once per window event when the room is this far below the target (x unit_scale)
 WINDOW_COLD_DROP = 0.5             # owner: ... and the room has fallen this much since the window opened (x unit_scale) ...
 WINDOW_NOTIFY_AFTER = datetime.timedelta(minutes = 15)   # owner: ... and the window has been open this long
+WINDOW_NOTIFY_WAIT = 24            # hours: the notify app keeps a window message this long for a receiver who is away
+HOT_OVER_BELOW = 0.5               # 'Window closed' (getting hot) is over with the room this far below its line (x unit_scale)
 HEAT_RETURN_BELOW = 0.3            # owner: classic HVAC fan_only -> heat when the room is this far below the target (x unit_scale)
 MODE_REPEAT = datetime.timedelta(seconds = 60)       # owner 2026-12-18: classic sends the same hvac mode again only after this
 TABLE_ROOM_MAX_AGE = datetime.timedelta(hours = 4)   # owner 2026-12-18: classic table mode uses an old room value (no usable
@@ -324,6 +326,9 @@ class Heater:
         self.getting_hot_offset:float = cfg['getting_hot_offset']
         self.notify_cold_armed:bool = True
         self.notify_hot_armed:bool = False
+            # the window messages sent and not cleared yet; in the JSON so a restart can still clear them
+        self._window_told:set = {key for key in ('window_open_told', 'window_hot_told')
+                                 if self.store is not None and self.store.device(self.heater).get(key)}
         self._window_target = None         # shadow / adaptive: the target_eff of the last run, for the 'Window open' message
         self.notify_app = app.notify_app
         self.recipients = cfg.get('notify_receiver')
@@ -663,6 +668,7 @@ class Heater:
                 self.notify_hot_armed = True
             self.window_last_closed = self.ADapi.datetime(aware=True)
             self.windows_is_open = False
+            self._window_messages_over(closed = True)
             self.ADapi.run_in(self._set_indoortemp, 60)
 
     def _window_notify_timer(self, **kwargs) -> None:
@@ -758,6 +764,7 @@ class Heater:
         self._increasing_now()
         self._spend_now()
         self._check_room_sensor()
+        self._window_messages_over()
 
     def _window_temp_reported(self, entity, attribute, old, new, **kwargs) -> None:
         """ window_sensor_temp: a run when the value moved window_trigger_delta since the run that last used it. """
@@ -1316,9 +1323,13 @@ class Heater:
                 message = f"Window near {self.friendly_name()} is open and the inside temperature is {round(in_temp, 1)}°, target {round(target, 1)}°",
                 message_title = "Window open",
                 message_recipient = self.recipients,
-                also_if_not_home = False
+                also_if_not_home = False,
+                wait_until_home = True,
+                max_wait_hours = WINDOW_NOTIFY_WAIT,
+                data = {'tag': f"window_open_{self.heater}"}
             )
             self.notify_cold_armed = False
+            self._set_window_told('window_open_told', True)
         elif (
             not self.windows_is_open
             and self.notify_hot_armed
@@ -1329,9 +1340,42 @@ class Heater:
                 message = f"No Window near {self.friendly_name()} is open and it is getting hot inside! {in_temp}°",
                 message_title = "Window closed",
                 message_recipient = self.recipients,
-                also_if_not_home = False
+                also_if_not_home = False,
+                wait_until_home = True,
+                max_wait_hours = WINDOW_NOTIFY_WAIT,
+                data = {'tag': f"window_hot_{self.heater}"}
             )
             self.notify_hot_armed = False
+            self._set_window_told('window_hot_told', True)
+
+    def _window_messages_over(self, closed:bool = False) -> None:
+        """ Every run (an opened window starts one) and when all windows closed: clears a window message whose condition is
+            over, on the phones and in a notify app that still holds it. 'Window open': all windows closed (closed: just
+            seen; else, as after a restart, every sensor must say so). 'Window closed' (getting hot): a window opened, or the
+            room HOT_OVER_BELOW under the line. """
+        if 'window_open_told' in self._window_told and (
+            closed or all(self.ADapi.get_state(w, namespace = self.namespace) == 'off' for w in self.windowsensors)
+        ):
+            self._set_window_told('window_open_told', False)
+            self._clear_notification("Window open", f"window_open_{self.heater}")
+        if 'window_hot_told' in self._window_told:
+            room = self._room_now()[0]
+            if room is None and self.target_mode == 'table':   # the reading the message was based on (_table_cycle)
+                room = to_float(self.ADapi.get_state(self.heater, attribute = 'current_temperature', namespace = self.namespace))
+            line = self.target_indoor_temp + self.getting_hot_offset - HOT_OVER_BELOW * self.unit_scale
+            if self.windows_is_open or (room is not None and room < line):
+                self._set_window_told('window_hot_told', False)
+                self._clear_notification("Window closed", f"window_hot_{self.heater}")
+
+    def _clear_notification(self, title:str, tag:str) -> None:
+        if self.notify_app is not None:
+            self.notify_app.send_notification(
+                message = 'clear_notification',
+                message_title = title,
+                message_recipient = self.recipients,
+                also_if_not_home = True,       # also who left after getting it
+                data = {'tag': tag}
+            )
 
     def _check_room_sensor(self) -> None:
         """ Every run: logs a change between the indoor sensor and its backup, and tells once per dropout (WARNING and a
@@ -1358,14 +1402,7 @@ class Heater:
         if silent < max(ROOM_SILENT_NOTIFY, self.room_stale):
             if self._room_silent_told and has_value:   # no value: the app just restarted, the sensor is not back
                 self._set_room_silent_told(False)
-                if self.notify_app is not None:
-                    self.notify_app.send_notification(
-                        message = 'clear_notification',
-                        message_title = "Room sensor silent",
-                        message_recipient = self.recipients,
-                        also_if_not_home = True,       # also who left after getting it
-                        data = {'tag': f"room_sensor_{self.heater}"}
-                    )
+                self._clear_notification("Room sensor silent", f"room_sensor_{self.heater}")
             return
         if self._room_silent_told or self._automation_off():
             return
@@ -1380,18 +1417,31 @@ class Heater:
                 message_title = "Room sensor silent",
                 message_recipient = self.recipients,
                 also_if_not_home = False,
+                deliver = 'daytime',
+                wait_until_home = True,
+                max_wait_hours = 0,            # no limit: it is cleared when the sensor is back
                 data = {'tag': f"room_sensor_{self.heater}"}
             )
 
     def _set_room_silent_told(self, told:bool) -> None:
         self._room_silent_told = told
+        self._store_told('room_silent_told', told)
+
+    def _set_window_told(self, key:str, told:bool) -> None:
+        if told:
+            self._window_told.add(key)
+        else:
+            self._window_told.discard(key)
+        self._store_told(key, told)
+
+    def _store_told(self, key:str, told:bool) -> None:
         if self.store is None:
             return
         device = self.store.device(self.heater)
         if told:
-            device['room_silent_told'] = True
+            device[key] = True
         else:
-            device.pop('room_silent_told', None)
+            device.pop(key, None)
         self.store.save()
 
     def _window_cold_due(self, in_temp:float) -> bool:
@@ -3398,7 +3448,8 @@ class Notify_Mobiles:
         self.namespace = namespace
 
     def send_notification(self, **kwargs) -> None:
-        """ Sends notification to recipients via Home Assistant notification. """
+        """ Sends notification to recipients via Home Assistant notification, at once: the keys for later delivery
+            (deliver, wait_until_home, max_wait_hours) are for a notify app and are ignored here. """
         message:str = kwargs['message']
         message_title:str = kwargs.get('message_title', 'Home Assistant')
         message_recipient:list = kwargs.get('message_recipient') or []
