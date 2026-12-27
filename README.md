@@ -1031,8 +1031,8 @@ In a one-device app all keys (app-level and device keys) go at the top level of 
 | `unit_of_measurement` | string | no | from sensors | `C` or `F`. Without it the unit is read from `outside_temperature`, then from the devices' `indoor_sensor_temp`. If no unit is found the app stops. An indoor sensor in the other unit logs a WARNING: mixed C / F sensors are not supported. |
 | `json_path` | string | no | `<config>/persistent/Climate/` | Folder for `<app name>.json` (learned setpoints, HVAC fan mode, controller state). Must end with `/`. `<config>` is AppDaemon's config folder. The default folder is created, your own must exist. |
 | `vacation` | entity | no | `input_boolean.vacation` if it exists | `input_boolean` that turns on vacation. |
-| `notify_app` | string | no | none | Name of your own notification app (it needs a `send_notification` method). Without it the Home Assistant `notify` service is used. |
-| `notify_receiver` | list | no | none | Receivers of the notifications, for example `mobile_app_your_phone`. One value or a list. Alias `recipient`. |
+| `notify_app` | string | no | none | Name of a notification app: `notify_mobiles`, or your own with a `send_notification(**kwargs)` method. Without it the Home Assistant `notify` service is used. See [Notifications](#notifications). |
+| `notify_receiver` | list | no | none | Receivers of the notifications, for example `mobile_app_your_phone`. With `notify_mobiles`: the person labels in that app. One value or a list. Alias `recipient`. |
 | `OutLux_sensor` | entity | no | none | Own outdoor lux sensor. |
 | `OutLuxMQTT` | string | no | none | MQTT topic of an own outdoor lux sensor. |
 | `OutLux_sensor_2` | entity | no | none | Second own outdoor lux sensor. |
@@ -1287,8 +1287,28 @@ The configuration is checked with pydantic models (`AppConfig` and `DeviceConfig
 - Notifications go to `notify_receiver` (or `recipient`).
 - Without `notify_app` the Home Assistant service `notify/<receiver>` is called for each receiver, with a title and a message. Without receivers nothing is sent.
 - With `notify_app` your app's `send_notification(message=..., message_title=..., message_recipient=..., also_if_not_home=False, data={'tag': ...}, wait_until_home=True, max_wait_hours=...)` is called, for "Room sensor silent" also with `deliver='daytime'`. If the app is not found, a WARNING is logged and no notifications are sent. A message that no longer applies is cleared with `message='clear_notification'`, the same tag and `also_if_not_home=True`. Your own app must accept all these keys (`**kwargs`) and pass `data` and the clear on to the Companion app (`notify_mobiles` does); it may ignore `deliver`, `wait_until_home` and `max_wait_hours`.
-- **With the `notify_mobiles` app from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps)** set `notify_app: notify_mobiles` (the name of your `notify_mobiles` app in `apps.yaml`). Then `notify_receiver` is a list of the **person labels** you defined under `recipients` in `notify_mobiles` (for example `[Me]`), not phone service names such as `mobile_app_...`. A label that does not exist there receives nothing. Without `notify_receiver`, nobody is notified. A recipient that has a `tracker` only receives while the tracker is `home`.
-- **Waiting until you are home needs `notify_mobiles` 0.4.0 or newer.** A message for a recipient who is away is then kept and sent when they come home: "Window open" and "Window closed" for up to 24 hours, "Room sensor silent" with no limit, and only in the daytime (from `daytime_start` in `notify_mobiles`). A message that no longer applies before that is removed and never sent. An older `notify_mobiles` ignores this: who is away gets nothing. Without `notify_app` everything is sent at once, home or not.
+- **With the `notify_mobiles` app from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps)** set `notify_app: notify_mobiles` (the name of your `notify_mobiles` app in `apps.yaml`). Then `notify_receiver` is a list of the **person labels** you defined under `recipients` in `notify_mobiles` (for example `[Me]`), not phone service names such as `mobile_app_...`. A label that does not exist there receives nothing. Without `notify_receiver`, nobody is notified. A recipient that has a `tracker` only receives while the tracker is `home`. A recipient without `tracker` counts as home and gets every message without waiting for them to come home.
+
+  ```yaml
+  heater_bathroom:
+    module: climateCommander
+    class: Climate
+    dependencies:
+      - weather
+      - notify_mobiles
+    climate: climate.bathroom_floor
+    type: heater
+    indoor_sensor_temp: sensor.bathroom_temperature
+    target_indoor_temp: 22
+    windowsensors:
+      - binary_sensor.bathroom_window
+    notify_app: notify_mobiles
+    notify_receiver:
+      - Me                       # a person label in notify_mobiles
+  ```
+
+  Only list apps under `dependencies` that exist in your configuration. Otherwise this app does not start, and there may be no error in the log.
+- **Waiting until you are home needs `notify_mobiles` 0.4.0 or newer.** A message for a recipient who is away is then kept and sent when they come home: "Window open" and "Window closed" for up to 24 hours, "Room sensor silent" with no limit, and only in the daytime (from `daytime_start` in `notify_mobiles`, see [Set up: hold messages at night](https://github.com/Pythm/Pythm_AppdaemonApps#set-up-hold-messages-at-night)). A message that no longer applies before that is removed and never sent. An older `notify_mobiles` ignores this: who is away gets nothing. Without `notify_app` everything is sent at once, home or not.
 - **"Window open"**: sent once per opening, the first time all of these hold: a window has been open for 15 minutes, the room is more than 0.3 (0.54 F) below the target, and the room has fallen at least 0.5 (0.9 F) since the window opened. So the message comes at the lower of target - 0.3 and the room at opening - 0.5. Example, target 23: opened at 22.6, the message comes at 22.1; opened at 24.0, below 22.7. A window that is already open when the app starts counts from its last change, with the first room value the app sees as the value at opening. The target is `target_indoor_temp`, 0.5 lower during `daytime_savings` (classic and `shadow`); with `adaptive` it is the controller's effective target of the last run (with the savings, increase, wind and rain shifts). The room is the indoor sensor (adaptive: the filtered value of the last run, or a new report). Table-mode heaters also compare with `target_indoor_temp`. It is sent again only after all windows were closed and one is opened again. The outdoor temperature and `getting_cold` play no part. Message: `Window near <name> is open and the inside temperature is <temp>°, target <target>°`. It is removed from the phone when all windows are closed.
 - **"Window closed"**: sent once after all windows are closed, the first time the room is at or above the target plus `getting_hot_offset` (default 10) and the outdoor temperature is above `getting_cold`. Message: `No Window near <name> is open and it is getting hot inside! <temp>°`. It is removed from the phone when a window is opened, or when the room is more than 0.5 (0.9 F) below that line.
 - **Removed from the phone** works for the Companion app (`mobile_app_...`) only, also after a restart of the app. On iOS the Companion app must have been used recently.
