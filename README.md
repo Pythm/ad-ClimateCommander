@@ -1408,7 +1408,7 @@ These are intended. Please do not report them as bugs.
 ---
 ## 📌 License  
 
-[MIT License](https://github.com/Pythm/ad-ClimateCommander/blob/main/LICENSE)
+[MIT License](LICENSE)
 
 ---
 ## 🙋 Contributing  
