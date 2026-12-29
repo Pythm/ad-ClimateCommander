@@ -12,14 +12,14 @@
         R_used     = primary room sensor | backup + learned backup bias | internal - bias_int | None
         ff         = ff_bias_weight * bias_int(out_slow, windy, raining) + outdoor_gain * (target - out_slow)
         excess     = window - R_used - base_w(out_temp, windy, raining)      (learned no-sun baseline)
-        solar      = min(solar_max, solar_gain * solar_f)  (rises at once, decays slowly)
+        solar      = min(solar_max, solar_gain * solar_f)  (rises at once, but only on a higher window reading; decays slowly)
         sp_ctrl    = clamp(target_eff + ff + i_term + Kp * (centre - (in_f + rate * lead)) + push - solar)
     centre = target_eff - BAND_LOW / 2: the room is steered into the band target_eff - BAND_LOW .. target_eff (heating); above
     it the setpoint steps down at once, and an HVAC never stays in fan_only / cool below the band with the windows shut.
     With a learned hold (setpoint - target_eff that held the room, by outdoor temperature and weather class) ff is
     blended toward it by n / (n + N_PRIOR); push = learned gain x deficit during a recovery episode (0 until learned).
-    The power-state layer (with the comfort guard), the window/vacation overrides and the HVAC mode choice
-    sit on top. Normal changes: at most one per MIN_CHANGE_S; in heat an increase is at most STEP_UP (STEP_UP_EDGE at a
+    The power-state layer (with the comfort guard; on an HVAC spend is the daytime_increasing shift of target_eff
+    instead), the window/vacation overrides and the HVAC mode choice sit on top. Normal changes: at most one per MIN_CHANGE_S; in heat an increase is at most STEP_UP (STEP_UP_EDGE at a
     period start or end), a learned sun ahead can hold it back, a decrease goes straight to the computed value.
 
     Nothing here is tuned to one house: the window baseline and the internal-sensor bias are learned by
@@ -34,7 +34,7 @@ import bisect
 import datetime
 import math
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # ---------------------------------------------------------------------------------------------------- #
 # Constants. [tuned] = chosen by a scripted search in a thermal simulation of rooms fitted to measured history;
@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 # ---------------------------------------------------------------------------------------------------- #
 VERSION = 1
 MIN_CHANGE_S = 720              # owner: at most one setpoint change per 12 min
-STEP = 0.5                      # the start after fan_only is this far below sp_ctrl
+STEP = 0.5                      # (deg) the start after fan_only is this far below sp_ctrl (_heat_start)
 ROOM_STALE_S = 3600             # room and backup sensor fresh when reported within 1 h (as classic), unless
                                 #    room_sensor_stale_minutes / backup_sensor_stale_minutes say otherwise
 WINDOW_STALE_S = 12 * 3600      # window sensor: the live ones report only on a ~1 C change, up to 14 h apart
@@ -60,8 +60,8 @@ COLD_START_MAX = 6.0            # (deg) owner: ... at target_eff + the deficit, 
                                 #    once and held ...
 COLD_BACK_WITHIN = 1.0          # (deg) owner: ... until the room is this close to target_eff ...
 COLD_START_MAX_H = 8            # owner: ... or this many hours (safety); then one move to sp_ctrl, the integral set to it
-POWER_END_HOLD_S = 3600         # no automatic heat -> fan_only this long after a power state ended (the room was
-                                #    moved on purpose by spend; without this a small room went to fan_only right after spend)
+POWER_END_HOLD_S = 3600         # no automatic heat -> fan_only this long after a power state (save / reduce) ended. On a
+                                #    heat pump spend is a target shift since 1.6.0, with the hold after an increase instead
 DB_ABOVE = 0.1                  # (deg) deadband (cooling, table trim): integrate when the room is above target_eff by more than
 DB_BELOW = 0.25                 # (deg) ... this or below it by more than this. Heating uses the band, BAND_LOW / BAND_HYST
 I_CLAMP = 6.0                   # (deg) integral bound (floor thermostats read 5+ above the room)
@@ -96,7 +96,11 @@ COMFORT_GUARD = 1.5             # (deg) owner: power-state offset dropped when t
 SOLAR_MAX = 3.0                 # (deg) cap of the sun term (as the table cap)
 WINDOW_OFFSET = -3.0            # (deg) fallback prior of the window baseline when window_offset is not set
 TABLE_ADJ_MAX = 3.0             # (deg) table mode: sun + room-above-target correction cap (as classic)
-TRIM_CLAMP = 2.0                # (deg) table mode: trim integral bound
+TABLE_SEND_HYST = 0.35          # (deg) owner 2026-12-18, table mode (both controllers): a new setpoint only when the value is
+                                #    more than this from the climate's (0.25 rounding + 0.1); vacation, power state, savings,
+                                #    table entry, heater target, rain / wind changes and the window / reduce path send at once
+TRIM_CLAMP = 2.0                # (deg) table mode: trim integral bound. Fixed on purpose: the classic controller is the way to
+                                #    run a table without the trim
 DAY_TAU_S = 24 * 3600           # out_day filter (target_table)
 TARGET_TABLE_HOLD_S = 24 * 3600 # target_table entry changes at most once a day
 SAVE_EVERY_S = 3600             # persist at most once an hour (and on power-state changes)
@@ -156,6 +160,9 @@ SUN_BW = 2.0                    # (angle degrees) learned sun term by sun elevat
 ANTIC_LEAD_H = 1.0              # h: anticipation and forecast lead, at most recovery_hours; heaters x SOLAR_LEAD_H heater / hvac
 ANTIC_CHECK = 0.5               # anticipation stops when the sun term after the lead is below this share of what was expected ...
 ANTIC_OFF_S = 3 * 3600          # ... for this long
+ANTIC_MIN = 0.25                # (deg, x unit_scale) owner 2026-12-20: an expected extra sun term below this (half a setpoint
+                                #    step) does not hold an increase back: a few hundredths on a cloudy morning froze the
+                                #    integral below the band for up to 2 h, and ANTIC_CHECK never cancels a tiny expectation
 FC_WEIGHT = 0.5                 # share of the forecast outdoor change (lead vs now) added to the hold / push lookup temperature
 RECOVERY_H = 2.0                # recovery_hours when not set
 # Safety, steering band and start value (owner decisions of 2026-11-24). Heating unless noted.
@@ -165,11 +172,15 @@ BAND_HYST = 0.05                # (deg) above target_eff by more than this: the 
                                 #    (the filtered reading moves in 0.01 steps; 0.05 keeps one noisy report from doing it)
 QUICK_MODE_S = 600              # owner: fan_only / cool -> heat at the band floor after at least this in the mode (not MODE_MIN_S)
 WATCHDOG_S = 1800               # owner: fan_only / cool this long with the room below the band floor: heat is forced (WARNING log)
+SUN_ROOM_BAND = 0.3             # (deg) owner 2026-12-10: the sun term lowers the setpoint by none of it at target_eff - this, all of
+                                #    it at target_eff (linear between), not more while the room falls (_sun_used)
 SUN_FALL = 0.2                  # (deg per h) the sun term does not rise while the room falls at least this fast (rise): a cold
                                 #    window sensor over a falling room reads as 'sun' (window - room grows)
 SP_AVG_TAU_S = 24 * 3600        # owner: start value after savings = average setpoint of normal heating hours (forgetting 24 h) ...
 SP_AVG_MIN_S = 3 * 3600         # ... known once this much time is averaged ...
 SP_AVG_ABOVE = 0.5              # (deg) ... and sent as average + this at the end of savings while no hold is learned
+SP_AVG_BELOW = 0.5              # (deg) owner: once it is known, an HVAC going from fan_only / cool to heat starts no lower than
+                                #    the average - this
 COND_CLASS = dict(sunny = 'clear', **{'clear-night': 'clear'}, cloudy = 'cloudy', partlycloudy = 'cloudy', fog = 'cloudy',
                   rainy = 'rain', pouring = 'rain', lightning = 'rain', **{'lightning-rainy': 'rain'},
                   snowy = 'snow', **{'snowy-rainy': 'snow'})   # weather entity states -> learned classes (others: none)
@@ -621,9 +632,11 @@ class IndoorController:
         self.below_line_since = None      # ... since when an HVAC in fan_only / cool has the room below the band floor ...
         self.watch_armed = True           # ... and the watchdog may log (again once the room is back in the band)
         self.quick_rep = None             # memory only: the room report the last quick step down was made on
+        self.quick_from = None            # memory only: (setpoint, target_eff) before the first quick step down of a sequence
         self.mode_lost = False            # per run: the last mode command was not taken by the unit
         self.sun_falling = False          # per run: the room falls too fast for the sun term to rise (and base_w to learn)
-        self.sun_gate = None              # per run: why the sun term may not rise ('down': no sun, 'falling'), None: it may
+        self.sun_gate = None              # per run: why the sun term may not rise ('down': no sun, 'falling': the room falls,
+                                          # 'window': it would rise but the window sensor has not), None: it may
         self.drop_hold_until = None       # (persisted) no heat -> fan_only until then: the target dropped at a period start
         self.saving_end_t = None          # memory only: the run at which daytime_savings last ended
         self.rise = self.rise_fan = None  # per run: the room trends judged over RISE_SPAN_S / the last 30 min
@@ -642,11 +655,16 @@ class IndoorController:
         self.solar_f = 0.0
         self.exc_hist = []
         self.window_prev = None           # the window reading of the last run (memory only)
+        self.window_ref = None            # the window reading a higher one must beat for the sun term to rise (memory only)
+        self.sun_raw = 0.0                # the sun term of this run before the room gate (_sun_used)
+        self.sun_used = None              # the part of it that lowered the setpoint at the last run (memory only)
+        self.sun_room = None              # the room share of the last run (0 .. 1, None: not gated), diagnostics
         self.last_sun = None
         # controller state
         self.i_term = 0.0
         self.i_cool = 0.0
         self.trim_i = 0.0
+        self.table_sig = None             # table mode: the discrete inputs of the last run (TABLE_SEND_HYST)
         self.ff_prev = None
         self.ff_ok_prev = None
         self.ff_jump = 0.0                # the change of the feed-forward the integral took over this run
@@ -673,6 +691,10 @@ class IndoorController:
         self.started = False              # bumpless start done
         self.vac_prev = None              # vacation flag of the last run (memory only: no cold start after a restart)
         self.vac_end = False              # this run is the first one after a vacation ended
+        self.after_off = False            # memory only: the first run after the device turned the climate on again at the
+                                          # vacation end (vacation_keep_off): no QUICK_MODE_S wait at the band floor
+        self.base_tgt = None              # the target of the last run without its shifts: target_indoor_temp or the target_table
+                                          # entry (memory only). The device compares the room with it for the screens
         self.cold_start = None            # when the cold start after a vacation began (memory only)
         self.cold_sp = None               # its setpoint
         self.logged = set()               # log-once flags
@@ -916,7 +938,8 @@ class IndoorController:
     def _solar(self, inp, R, now, dt_s, windy, raining):
         """ excess = window - R_used - base_w; solar_f rises at once and decays with solar_decay_s. It rises on a new
             window reading or a sample that is due, not on every run: excess holds the raw room reading, so a run on each
-            room report would catch every dip of the room as sun, and the term would grow with the number of runs. """
+            room report would catch every dip of the room as sun, and the term would grow with the number of runs.
+            And it rises only when the window sensor itself shows warming (window_ref, below). """
         w_ok = inp.window is not None and (inp.window_age_s is None or inp.window_age_s <= self.window_stale)
         excess, raw = None, 0.0
         may_rise = True
@@ -943,11 +966,28 @@ class IndoorController:
         else:
             sun_up = True
         self.sun_falling = self.rise is not None and self.rise <= -SUN_FALL * self.s
-        self.sun_gate = 'down' if not sun_up else 'falling' if self.sun_falling else None
-        if not sun_up or self.sun_falling:
+        gated = not sun_up or self.sun_falling
+        if gated:
             raw = 0.0
         decayed = self.solar_f * math.exp(-dt_s / self.t.solar_decay_s)
-        self.solar_f = max(raw, decayed) if may_rise else decayed
+        new = max(raw, decayed) if may_rise else decayed
+        # Owner: a room that drops under a window sensor that has not risen must not create or raise the sun term. A window
+        # sensor may report only on a change of about 1 degree, so its reading can be hours old when a room sensor in the
+        # airflow drops in one report, and just then the trend that closes the gate above is unknown. The term rises only
+        # at a run where the window reading is above window_ref: its value at the last run where the term was free to
+        # rise, or the lowest reading since when the gates above held it (so a window that warmed meanwhile counts once
+        # they open). Without that the term keeps its value or falls.
+        warmer = self.window_ref is None or (w_ok and inp.window > self.window_ref)
+        held = not warmer and new > self.solar_f
+        if not held:
+            self.solar_f = new
+        if w_ok and gated and self.window_ref is not None:
+            self.window_ref = min(self.window_ref, inp.window)
+        elif w_ok and (may_rise or self.window_ref is None or inp.window < self.window_ref):
+            # a run where the term may not rise (no new window reading, no due sample) keeps a lower reference: a window
+            # that warmed behind the gates still counts at the next new reading or due sample
+            self.window_ref = inp.window
+        self.sun_gate = 'down' if not sun_up else 'falling' if self.sun_falling else 'window' if held else None
         return excess, w_ok
 
     def _learn(self, inp, now, src, w_ok, windy, raining, rate60):
@@ -963,6 +1003,7 @@ class IndoorController:
         if not gap_ok:
             self.gap_off = now
         elif self._sample_due(self.last_gap_sample, now):
+            # outdoor temperature, wind and rain only. No weather-class term on purpose: the sun term cannot rise at night
             self.base_w.sample(inp.out_temp, inp.window - inp.room, windy, raining,
                                self._sample_weight(self.last_gap_sample, self.gap_off, now))
             self.last_gap_sample = now
@@ -1112,7 +1153,7 @@ class IndoorController:
             return t is not None and (now - t).total_seconds() >= HOLD_SETTLE_S
         ok = (settled(self.band_since) and settled(self.sp_since) and settled(self.mode_since) and inp.setpoint is not None
               and self.out_slow is not None and not inp.windows_open and not inp.vacation and inp.power_state == 'normal'
-              and self.pw_state == 'normal' and self.cold_start is None and solar < self.t.sun_deadband * s
+              and self.pw_state == 'normal' and self.cold_start is None and self.sun_raw < self.t.sun_deadband * s
               and (inp.since_window_closed_s is None or inp.since_window_closed_s >= WINDOW_CLOSED_S)
               and (self.rise is None or abs(self.rise) <= HOLD_STEADY * s)
               and inp.setpoint > self.limits(base)[0] + STEP * s    # not at the lower clamp
@@ -1240,6 +1281,8 @@ class IndoorController:
         """ owner (hard rule): with the windows shut and no vacation the room never stays BAND_LOW below target_eff
             without heating. An HVAC in fan_only or cool goes to heat at in_f <= target_eff - BAND_LOW after QUICK_MODE_S in
             the mode, whatever the sun term, MODE_MIN_S, the hold after a power state or wind say; on an estimate too.
+            owner 2026-12-20: in the first run after the device turned the climate on again at the vacation end
+            (after_off) without that wait, so heat and the cold start come at once.
             Watchdog: below that line for WATCHDOG_S in fan_only / cool (the unit did not take heat, for any reason):
             heat is forced at every run, one WARNING per incident. True when it switched to heat. """
         s = self.s
@@ -1256,15 +1299,17 @@ class IndoorController:
             self.below_line_since = now
         below_s = (now - self.below_line_since).total_seconds()
         watchdog = below_s >= WATCHDOG_S - 1
-        rule = src is not None and (self.mode_since is None or (now - self.mode_since).total_seconds() >= QUICK_MODE_S - 1)
+        rule = src is not None and (self.after_off or self.mode_since is None
+                                    or (now - self.mode_since).total_seconds() >= QUICK_MODE_S - 1)
         if not (rule or watchdog):
             return False
         ff, _ = self._ff_hold(self._ff(base, windy, raining), windy, raining)
-        sp_ctrl, _ = self._pi(tgt, ff, solar, rate, base, dt_s, False)
+        sp_ctrl, p = self._pi(tgt, ff, solar, rate, base, dt_s, False)
         was = inp.hvac_mode
         self._mode(d, now, 'heat')
         if not self._cold_begin(d, inp, now, tgt):
-            self._send(d, inp, now, sp_ctrl - STEP, bypass = True)
+            # after a vacation this is the whole way back in one change, as in heat (not held to the +0.5 step)
+            self._send(d, inp, now, self._heat_start(d, base, tgt, ff, p, solar, sp_ctrl), bypass = True)
         self.started = True
         if watchdog:
             if self.watch_armed:
@@ -1275,6 +1320,24 @@ class IndoorController:
             d.logs.append(('INFO', "room %.1f at or below target %.1f - %.1f: %s -> heat." % (self.in_f, tgt, BAND_LOW * s, was)))
         d.diag['floor_heat'] = 'watchdog' if watchdog else 'band floor'
         return True
+
+    def _heat_start(self, d, base, tgt, ff, p, solar, sp_ctrl):
+        """ The setpoint an HVAC starts with when it goes from fan_only / cool to heat: STEP below sp_ctrl. owner: once the
+            average setpoint of normal heating hours is known, not below that average - SP_AVG_BELOW, within limits().
+            Every quick step down above the target took the integral with it, so after an overshoot sp_ctrl is near the
+            lower limit, and a unit that regulates on its own sensor (reading above the room) would idle in heat. When
+            the start is above sp_ctrl the integral is set so that sp_ctrl is the value sent (as at the end of savings):
+            the next run does not step down again. Before the average is known: sp_ctrl - STEP, as it was. """
+        s = self.s
+        start = sp_ctrl - STEP * s
+        if self.sp_avg is None:
+            return start
+        lo, hi = self.limits(base)
+        start = round_half(clamp(max(start, self.sp_avg - SP_AVG_BELOW * s), lo, hi))
+        if start > sp_ctrl:
+            self.i_term = clamp(start - (tgt + ff + p - solar), -I_CLAMP * s, I_CLAMP * s)
+            d.diag.update(sp_ctrl = start, i = self.i_term)
+        return start
 
     def _step_up(self, now):
         """ The largest normal increase now: STEP_UP_EDGE once within EDGE_S after a period start or end, else STEP_UP. """
@@ -1415,6 +1478,10 @@ class IndoorController:
         """ One control run. Returns the commands; the caller sends hvac_mode first, then temperature. """
         d = Decision()
         now, cfg = inp.now, self.cfg
+        if cfg.kind == 'hvac' and inp.power_state == 'spend':
+            # owner 2026-12-18: on a heat pump spend acts as daytime_increasing (one target shift with an increase,
+            # savings win), not as a setpoint offset. The hold after it comes from the device (after_increase).
+            inp = replace(inp, power_state = 'normal', increasing = True)
         dt_s = 720.0 if self.last_run is None else clamp((now - self.last_run).total_seconds(), 0.0, 6 * 3600.0)
         self.last_run = now
         self.mode_lost = False
@@ -1428,12 +1495,13 @@ class IndoorController:
         real = src in ('primary', 'backup')
         rate = self._rate(now, self.t.rate_window_s) if real else 0.0
         rate60 = ls_slope_h(self.hist, now, 3600, 1800) if real else None
-        base = self.target_base(inp, now)
+        base = self.base_tgt = self.target_base(inp, now)
         self.rise = self._rate_wide(now, RISE_SPAN_S) if real else None
         self.rise_fan = self._rise_fan(now) if real else None
         excess, w_ok = self._solar(inp, R, now, dt_s, windy, raining)
         self._learn(inp, now, src, w_ok, windy, raining, rate60)
-        solar = min(self.solar_max, cfg.solar_gain * self.solar_f)
+        solar = self.sun_raw = min(self.solar_max, cfg.solar_gain * self.solar_f)
+        self.sun_room = None
         flags = (bool(inp.saving), bool(inp.increasing))
         if self.flags_prev is not None and flags != self.flags_prev:
             self.edge_t, self.edge_used = now, False    # a period started or ended: one larger step up is allowed
@@ -1452,6 +1520,7 @@ class IndoorController:
         self._sun_learn(inp, now, w_ok)
         if inp.hvac_mode != 'heat' or cfg.target_mode == 'table':
             self.ep = self.below_since = self.band_since = self.tgt_prev = None
+            self.quick_from = None
         d.diag = dict(src = src, R = R, in_f = self.in_f, rate = rate, rate_wide = self._rate_wide(now),
                       excess = excess, solar = solar, out_slow = self.out_slow, out_day = self.out_day,
                       base_w = self.base_w.value(inp.out_temp, windy, raining) if inp.out_temp is not None else None,
@@ -1467,6 +1536,9 @@ class IndoorController:
             self._fan_only(*args)
         elif inp.hvac_mode == 'heat':
             self._heat(*args)
+        self.after_off = False
+        if self.sun_room is not None:
+            d.diag.update(solar_used = round(self.sun_used, 3), sun_room = round(self.sun_room, 3))
         if self.last_save is None or (now - self.last_save).total_seconds() >= SAVE_EVERY_S:
             d.save = True
         if d.save:
@@ -1475,6 +1547,26 @@ class IndoorController:
 
     def _clear_pw(self):
         self.pw_state, self.pw_base, self.pw_tripped = 'normal', None, False
+
+    def _sun_used(self, sun, tgt, src):
+        """ The part of the sun term that may lower the setpoint (owner 2026-12-10). The sun on the window sensor helps
+            a room below the target up, so it must not turn the climate down then, nor while the room falls: it lowers
+            only with the room close to, at or above the target. Share: 0 at tgt - SUN_ROOM_BAND, rising linearly to all
+            of it at tgt (no jump at one line). While the room falls (rise below 0, judged over 30 min or more) it may not
+            lower more than at the last run (it can still fade); an unknown trend counts as falling below the target and
+            not at or above it. Without a room sensor (estimate, nothing) as before: all of it. The term itself (sun_raw)
+            still holds increases back (anticipation, sun_freeze, the return to heat from fan_only). """
+        if src not in ('primary', 'backup') or self.in_f is None:
+            self.sun_used, self.sun_room = sun, None
+            return sun
+        band = SUN_ROOM_BAND * self.s
+        share = clamp((self.in_f - (tgt - band)) / band, 0.0, 1.0)
+        used = share * sun
+        falling = self.rise < 0 if self.rise is not None else self.in_f < tgt
+        if falling:
+            used = min(used, self.sun_used or 0.0)
+        self.sun_used, self.sun_room = used, share
+        return used
 
     def _freeze(self, inp, src, tgt):
         if inp.windows_open:
@@ -1534,6 +1626,29 @@ class IndoorController:
             self.last_commanded = inp.setpoint
         self.started = True
 
+    def resume(self, now, vacation = False):
+        """ After the device's manual mode (owner 2026-12-20: a setpoint or mode changed by hand is held, update() is not
+            called meanwhile). The next run starts as after a restart (_bumpless with first: the integral holds the
+            climate's setpoint, or starts at 0 with the room far from target, so the output stage brings the setpoint up
+            at its normal pace; _pi does not integrate over the gap since the last run). No recovery episode, band or
+            average-setpoint time spans the time in manual mode, and the setpoint counts as new, so the hold learning
+            cannot take the hand setpoint.
+            vacation (owner 2026-12-20): the climate was kept off for a vacation (vacation_keep_off, no update() meanwhile).
+            The next run is the vacation end (vac_end: the cold start), and an HVAC turned on into fan_only goes to heat
+            at the band floor without the QUICK_MODE_S wait (after_off). The band-floor time from before the vacation is
+            forgotten. """
+        self.started = False
+        self.ep = self.below_since = self.band_since = self.band_tgt = None
+        self.sp_avg_t = None
+        self.sp_since = now
+        self.hold_off = now
+        self.quick_rep = self.quick_from = None
+        if vacation:
+            self.vac_prev = True
+            self.after_off = True
+            self.mode_cmd = self.below_line_since = None
+            self.watch_armed = True
+
     def _manual(self, d, inp, mode = 'heat'):
         """ A setpoint that is not the last one sent was changed by hand (or by another app): follow it. Not while
             the last change is younger than MIN_CHANGE_S: Home Assistant may still show the setpoint from before it
@@ -1581,6 +1696,7 @@ class IndoorController:
     def _heat(self, d, inp, now, dt_s, R, src, base, solar, rate, windy, raining):
         cfg, s = self.cfg, self.s
         tgt = self.target_eff(base, inp, windy, raining, 'heat')
+        solar = self._sun_used(solar, tgt, src)
         ff0 = self._ff(base, windy, raining)
         self._hold_learn(inp, now, R, src, tgt, ff0, solar, windy, raining, base)
         ff, w_hold = self._ff_hold(ff0, windy, raining)
@@ -1591,20 +1707,21 @@ class IndoorController:
         if first or manual:
             self._bumpless(d, inp, tgt, ff, solar, rate, first = first)
             self.cold_start = None
+            self.quick_from = None
         freeze = self._freeze(inp, src, tgt)
-        if freeze is None and self.t.sun_freeze > 0 and solar >= self.t.sun_freeze * s:
-            freeze = 'sun'
+        if freeze is None and self.t.sun_freeze > 0 and self.sun_raw >= self.t.sun_freeze * s:
+            freeze = 'sun'     # holds the integral back, lowers nothing: the sun on the window, also below the target
         if freeze is None and self.cold_start is not None:
             freeze = 'cold start'
         hv, hn = self._hold_value(self.key, windy, raining, self.cls)
         # owner: the first savings end before a hold is learned starts at the average setpoint of normal hours + 0.5
         boot = (self.saving_end_t == now and hv is None and self.sp_avg is not None and self.tgt_prev is not None
                 and tgt > self.tgt_prev + 1e-6 and self.in_f is not None and tgt - self.in_f > BAND_LOW * s)   # not when in the band
-        push = self._recovery(d, inp, now, dt_s, tgt, src, solar, manual, ff, hv)
-        antic, solar_exp = self._antic(inp, now, solar)
+        push = self._recovery(d, inp, now, dt_s, tgt, src, self.sun_raw, manual, ff, hv)
+        antic, solar_exp = self._antic(inp, now, self.sun_raw)   # holds an increase back only, never lowers
         in_band = self.in_f is not None and tgt - self.in_f <= BAND_LOW * s
-        if in_band:
-            antic = 0.0    # owner: inside the band (and above) the anticipation does not act
+        if in_band or antic < ANTIC_MIN * s:
+            antic = 0.0    # owner: inside the band (and above) the anticipation does not act, nor below ANTIC_MIN
         # owner: the integral does not grow while the push acts, while the room rises (judged over 30 min or more) and
         # while an increase waits for the sun ahead; it may still unwind
         block = 'push' if push > 0 else 'rising' if self.rise is not None and self.rise >= RISE_FREEZE * s else None
@@ -1619,6 +1736,7 @@ class IndoorController:
                       solar_exp = solar_exp, antic = 0.0)
         vac = cfg.vacation_temp if cfg.vacation_temp is not None else 10.0
         if inp.windows_open or inp.vacation:
+            self.quick_from = None
             self.restore_up = True    # the way back from the override is part of it: not held to STEP_UP
             self._clear_pw()
             self.cold_start = None
@@ -1636,10 +1754,9 @@ class IndoorController:
         active, edge = self._power_layer(d, inp, tgt, 'heat')
         if cfg.kind == 'hvac':
             if src in ('primary', 'backup'):
-                extra = cfg.spend_temp_offset if (inp.power_state == 'spend' and active) else 0.0
                 held = self.pw_ended is not None and (now - self.pw_ended).total_seconds() < POWER_END_HOLD_S
                 rising = self.rise_fan is not None and self.rise_fan >= FAN_RISE * s    # owner: over the last 30 min
-                if (self.in_f > tgt + FAN_ABOVE * s + extra and (cfg.has_fireplace or sp_ctrl <= lo + 1e-9 or rising)
+                if (self.in_f > tgt + FAN_ABOVE * s and (cfg.has_fireplace or sp_ctrl <= lo + 1e-9 or rising)
                         and not held and (inp.since_windy_s is None or inp.since_windy_s > FAN_WIND_S)
                         and self._mode_time_ok(now)):
                     if self._increase_hold(inp, tgt, solar):
@@ -1676,6 +1793,7 @@ class IndoorController:
                     return
                 self.pw_base = goal
         if active:
+            self.quick_from = None
             self._send(d, inp, now, self.pw_base + self.power_offset(inp.power_state, 'heat'), bypass = True)
             return
         if boot and not edge:
@@ -1689,6 +1807,26 @@ class IndoorController:
                 self._send(d, inp, now, start, bypass = True)
                 self.edge_used = True
                 return
+        if self.quick_from is not None and self.in_f is not None and self.in_f <= tgt and inp.setpoint is not None:
+            # owner 2026-12-20: the way back after quick steps down. Back at the target, one change towards the setpoint
+            # before the first step - STEP (minus a target drop since), only when above the setpoint and sp_ctrl; the
+            # integral is set so that sp_ctrl is that value (no step down again). Without it the setpoint stayed low until
+            # the room was BAND_LOW below the target and then climbed STEP_UP per change (live: 19.5 after a night-savings
+            # start, compressor off 3 h)
+            sp0, tgt0 = self.quick_from
+            self.quick_from = None
+            full = clamp(sp0 - STEP * s - max(0.0, tgt0 - tgt), lo, hi)
+            # owner 2026-12-20: halfway between the setpoint in force and that value (rounded down to the 0.5 grid). The
+            # whole way overshot in the model (a morning push 26.5 stepped to 24.5, back to 26.0, the room 0.3 over and
+            # stepped down again); halfway keeps the faster mornings without the cycle
+            back = math.floor(full + inp.setpoint + 1e-9) / 2
+            if back > inp.setpoint and back > round_half(sp_ctrl):
+                self.i_term = clamp(back - (tgt + ff + push + p - solar), -I_CLAMP * s, I_CLAMP * s)
+                d.diag.update(sp_ctrl = back, i = self.i_term, way_back = back)
+                d.logs.append(('INFO', "room %.1f back at the target %.1f after the quick steps down: setpoint %s -> %s."
+                               % (self.in_f, tgt, inp.setpoint, back)))
+                self._send(d, inp, now, back, bypass = True)
+                return
         if (self.in_f is not None and self.in_f > tgt + BAND_HYST * s and inp.setpoint is not None and not edge
                 and self.last_rep_t is not None and self.last_rep_t != self.quick_rep):
             # owner: above the target the setpoint comes down one step per run at once (not after MIN_CHANGE_S), at most
@@ -1699,6 +1837,8 @@ class IndoorController:
                     self.i_term = clamp(self.i_term - (sp_ctrl - down), -I_CLAMP * s, I_CLAMP * s)
                     d.diag.update(sp_ctrl = down, i = self.i_term)
                 self.quick_rep = self.last_rep_t
+                if self.quick_from is None:
+                    self.quick_from = (inp.setpoint, tgt)
                 d.diag['quick_down'] = True
                 self._send(d, inp, now, down, bypass = True)
                 return
@@ -1750,6 +1890,7 @@ class IndoorController:
     def _fan_only(self, d, inp, now, dt_s, R, src, base, solar, rate, windy, raining):
         cfg, s = self.cfg, self.s
         tgt = self.target_eff(base, inp, windy, raining, 'heat')
+        solar = self._sun_used(solar, tgt, src)
         ff, w_hold = self._ff_hold(self._ff(base, windy, raining), windy, raining)
         if self.ff_jump and w_hold:
             self.i_term -= w_hold * self.ff_jump
@@ -1776,15 +1917,20 @@ class IndoorController:
                 and ((inp.daytime and inp.rain == 0) or self.in_f > inp.target + 3 * s)):
             self._mode(d, now, 'cool')
             return
-        if self.in_f <= tgt and solar < 1.0 * s:
+        # owner 2026-12-10: the sun on the window may hold the return to heat back (the room is expected to rise), the
+        # band floor (_floor_heat, target - 0.3) still forces heat
+        if self.in_f <= tgt and self.sun_raw < 1.0 * s:
             self._mode(d, now, 'heat')
             if not self._cold_begin(d, inp, now, tgt):
-                self._send(d, inp, now, sp_ctrl - STEP, bypass = True)   # instead of classic's start after fan_only (offset -1)
+                # instead of classic's start after fan_only (offset -1). After a vacation this is the whole way back in one
+                # change, as in heat (not held to the +0.5 step)
+                self._send(d, inp, now, self._heat_start(d, base, tgt, ff, p, solar, sp_ctrl), bypass = True)
             self.started = True
 
     def _cool(self, d, inp, now, dt_s, R, src, base, solar, rate, windy, raining):
         cfg, s = self.cfg, self.s
         tgt = self.target_eff(base, inp, windy, raining, 'cool')
+        solar = self._sun_used(solar, tgt, src)
         real = src in ('primary', 'backup')
         self.cold_start = None
         if inp.windows_open:
@@ -1820,8 +1966,8 @@ class IndoorController:
     def _table(self, d, inp, now, dt_s, R, src, base, solar, rate, windy, raining):
         """ Heater table mode with the adaptive trim: table base + rain/wind 1 -
             min(3, sun + room above target) + trim_i, then save / spend / vacation / min_temp as classic. The
-            room term uses R_used (an estimate counts); without any room value it is dropped (classic counts the
-            climate's current_temperature as the room then, which on a floor thermostat is the floor). """
+            room term uses R_used (an estimate counts); without any room value it is dropped, as in classic (the
+            climate's current_temperature is not the room: on a floor thermostat it is the floor). """
         cfg, s = self.cfg, self.s
         if inp.out_temp is None or inp.hvac_mode in (None, 'off'):
             return
@@ -1829,6 +1975,7 @@ class IndoorController:
         tb = self._table_base(e)
         save_t, vac_t = self._save_temp(tb, e), self._vacation_temp(tb, e)
         if inp.power_state == 'reduce' or inp.windows_open:
+            self.table_sig = None
             if inp.setpoint is None:
                 self._send(d, inp, now, cfg.min_temp, bypass = True)
             elif inp.setpoint > save_t:
@@ -1836,7 +1983,8 @@ class IndoorController:
             return
         sp = tb + (1.0 if (inp.raining or inp.wind_now) else 0.0)
         room_term = max(0.0, R - base) if R is not None else 0.0
-        sp -= min(TABLE_ADJ_MAX * s, cfg.solar_gain * self.solar_f + room_term)
+        sun = self._sun_used(cfg.solar_gain * self.solar_f, base, src)
+        sp -= min(TABLE_ADJ_MAX * s, sun + room_term)
         if (src in ('primary', 'backup') and not inp.vacation and inp.power_state == 'normal' and not inp.saving
                 and (inp.since_window_closed_s is None or inp.since_window_closed_s >= WINDOW_CLOSED_S)
                 and dt_s <= 3 * max(900, cfg.interval_s)):
@@ -1852,5 +2000,11 @@ class IndoorController:
             sp += cfg.spend_temp_offset
         sp = max(sp, vac_t, cfg.min_temp)
         d.diag.update(mode = 'table', target_eff = base, trim = self.trim_i, room_term = room_term, sp_ctrl = sp)
-        if inp.setpoint is None or round_half(sp) != inp.setpoint:
+        # owner 2026-12-18: a new setpoint only when sp is more than TABLE_SEND_HYST from the climate's, so a noisy room
+        # near the target cannot flip it at a .25 / .75 boundary; a run where a discrete input changed sends at once
+        sig = (inp.vacation, inp.power_state, bool(inp.saving), e.get('out'), cfg.target_heater_temp,
+               bool(inp.raining or inp.wind_now))
+        changed, self.table_sig = sig != self.table_sig, sig
+        if inp.setpoint is None or (round_half(sp) != inp.setpoint
+                                    and (changed or abs(sp - inp.setpoint) > TABLE_SEND_HYST * s)):
             self._send(d, inp, now, sp, bypass = True)

@@ -234,6 +234,7 @@ class DeviceConfig(_Model):
     daytime_increasing: List[DayPeriod] = Field(default_factory=list)
     silence: List[DayPeriod] = Field(default_factory=list)
     automate: Union[str, bool, None] = None
+    manual_control: str | None = None   # input_boolean the user created: on while manual mode holds a change by hand
     windowsensors: List[str] = Field(default_factory=list)
 
     screening: List[ScreenConfig] = Field(default_factory=list)
@@ -308,6 +309,13 @@ class DeviceConfig(_Model):
     def _entity_id(cls, value: Any) -> Any:
         if value is not None and not ENTITY_ID.match(value):
             raise ValueError("must be an entity id such as sensor.living_room_controller")
+        return value
+
+    @field_validator('manual_control')
+    @classmethod
+    def _manual_control_id(cls, value: Any) -> Any:
+        if value is not None and not ENTITY_ID.match(value):
+            raise ValueError("must be an entity id such as input_boolean.living_room_manual")
         return value
 
     @field_validator('sun_entity')
@@ -393,6 +401,7 @@ class DeviceConfig(_Model):
             'daytime_increasing': dump(self.daytime_increasing),
             'silence': dump(self.silence),
             'automate': self.automate if isinstance(self.automate, str) else None,
+            'manual_control': self.manual_control,
             'windowsensors': list(self.windowsensors),
             'screening': dump(self.screening),
             'cloud_cover': self.cloud_cover,
